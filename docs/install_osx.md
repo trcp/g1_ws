@@ -1,16 +1,18 @@
-# macOS（Pixi 環境）
+# macOS (Pixi Environment)
+[日本語](install_osx_ja.md)
+
 > [!CAUTION]
->  このセットアップ手順は以下の環境で検証されており，それ以外の環境では未検証です．
+> This setup procedure has been verified in the following environment and is untested in other environments:
 > - **macOS 26.6.2 | Intel**
 
-## Pixi 環境構築手順
+## Pixi Environment Setup Procedure
 
-1. `pixi` をインストールする．
-1. ワークスペースをビルドする．
+1. Install `pixi`.
+1. Build the workspace:
     ```bash
     pixi run build
     ```
 
 ---
 
-- [🏡 README にもどる](/README.md)
+- [🏡 Back to README](/README.md)

@@ -1,46 +1,48 @@
-# G1（ロボット実機）
-　前提として，以下のコマンドを実施して実機に SSH してログインしてください．
+# G1 (Physical Robot)
+[日本語](install_g1_ja.md)
+
+As a prerequisite, connect to the physical robot via SSH using the following command:
 ```bash
 ssh unitree@192.168.123.164
 ```
 
 > [!NOTE]
-> パスワードは `123` です．
+> The default password is `123`.
 
-## Onnxruntime をビルド
+## Build Onnxruntime
 
 > [!CAUTION]
-> - この作業の完了には **長時間** かかります．
-> - `onnxruntime` のビルドには **大量のメモリ，CPU プロセス** を消費します．他のプロセスは事前に止めておくことをおすすめします．
+> - This process takes a **long time** to complete.
+> - Building `onnxruntime` consumes a **significant amount of memory and CPU processes**. It is recommended to stop other processes beforehand.
 
-1. `onnxruntime` ディレクトリに移動する
+1. Navigate to the `onnxruntime` directory:
     ```bash
     cd ./onnxruntime
     ```
-1. `onnxruntime` ビルド環境を作成する
+1. Create the `onnxruntime` build environment:
     ```bash
     docker buildx build --platform=linux/arm64 -t onnxruntime:onboard .
     ```
-1. `onnxruntime` をビルドする
+1. Build `onnxruntime`:
     ```bash
     docker run --rm --runtime nvidia -v ${PWD}/build:/tmp/onnxruntime/build onnxruntime:onboard
     ```
-1. ビルドされた `onnxruntime` ファイルをローカルに持ってくる
+1. Copy the built `onnxruntime` files to the local directory:
     ```bash
     docker run --rm onnxruntime:onboard tar -C /tmp/onnxruntime -cf - include | tar -xf -
     ```
 
-## `erasers_g1` コンテナをビルド
+## Build `erasers_g1` Container
 
 > [!CAUTION]
-> - この作業の完了には **長時間** かかります．
-> - `erasers_g1` のビルドには **大量のメモリ，CPU プロセス** を消費します．他のプロセスは事前に止めておくことをおすすめします．
+> - This process takes a **long time** to complete.
+> - Building `erasers_g1` consumes a **significant amount of memory and CPU processes**. It is recommended to stop other processes beforehand.
 
-1. `g1_ws` 直下で `erasers_g1` コンテナをビルドします．
+1. Build the `erasers_g1` container in the root of `g1_ws`:
     ```bash
     docker compose build erasers_g1
     ```
-1. コンテナ中の ROS2 パッケージをビルドします．
+1. Build the ROS 2 packages inside the container:
     ```bash
     docker compose run --name colcon_build --rm erasers_g1 bash -ic '
     colcon build \
@@ -60,9 +62,9 @@ ssh unitree@192.168.123.164
     '
     ```
 
-## 起動手順
+## Launch Procedures
 
-1. `g1_ws` 直下で `erasers_g1` コンテナ内で [bringup.launch.py](/src/erasers_g1_bringup/launch/bringup.launch.py) を起動する．
+1. Launch [bringup.launch.py](/src/erasers_g1_bringup/launch/bringup.launch.py) inside the `erasers_g1` container from the root of `g1_ws`:
     ```bash
     docker compose run --rm \
         --name erasers_g1_bringup \
@@ -72,4 +74,4 @@ ssh unitree@192.168.123.164
 
 ---
 
-- [🏡 README にもどる](/README.md)
+- [🏡 Back to README](/README.md)
