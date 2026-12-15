@@ -32,7 +32,6 @@
   <depend>erasers_g1_obstacle_detection</depend>
   <depend>erasers_g1_person_tracker</depend>
   <depend>erasers_g1_machida_navigation</depend>
-  <depend>erasers_g1_machida_navigation</depend>
   <depend>erasers_g1_tasks</depend>
 
   <test_depend>ament_lint_auto</test_depend>

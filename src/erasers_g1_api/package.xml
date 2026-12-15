@@ -18,6 +18,7 @@
   <depend>std_msgs</depend>
   <depend>action_msgs</depend>
   <depend>voicevox_ros2_msgs</depend>
+  <depend>nakalab_whisper_api</depend>
   <depend>smach_ros</depend>
   <depend>amazing_hand_interfaces</depend>
   <depend>erasers_g1_interfaces</depend>

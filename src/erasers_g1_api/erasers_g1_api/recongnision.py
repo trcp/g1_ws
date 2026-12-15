@@ -1,46 +1,47 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Nakatogawa Laboratory. All rights reserved.
 
-"""Unitree G1 のWhisper音声認識Actionクライアントです．"""
+"""Unitree G1 の Whisper 音声認識 Action クライアントです．"""
 
-from rclpy.action import ActionClient
 from rclpy.node import Node
-from rclpy.callback_groups import ReentrantCallbackGroup
-from erasers_g1_api.vui_audio import wait_future
+import smach
 
-from erasers_g1_interfaces.action import WhisperRecongnition
+from nakalab_whisper_api.nakalab_whisper_api import VoiceRecognitionState
 
 from typing import Optional
 import math
 
 
 class WhisperSpeechToText():
-    """Whisper音声認識Actionを利用する同期クライアントです．
+    """VoiceRecognitionState をラップして音声認識を実行する同期クライアントです．
 
     Parameters
     ----------
     node : Node
-        Action通信に使用するROS 2ノード．
+        Action 通信に使用する ROS 2 ノード．
+    server_timeout_sec : float, optional
+        Action サーバー接続待機のタイムアウト［s］．
 
     Methods
     -------
     recongnition
-        音声認識Goalを送信し，認識文を返します．
+        VoiceRecognitionState を実行し，認識文を返します．
     cancel_recongnition_action
-        実行中の音声認識Goalをキャンセルします．
+        互換性維持のためのキャンセルメソッドです．
     """
 
-    __action_name = '/whisper_recongnition_action'
+    __action_name = 'voice_recognition'
     __server_timeout_sec = 10.0
-    __minimum_recording_time_sec = 1.0
 
-    def __init__(self, node: Node):
-        """Whisper音声認識Actionクライアントを初期化します．
+    def __init__(self, node: Node, server_timeout_sec: float = __server_timeout_sec):
+        """音声認識クライアントを初期化します．
 
         Parameters
         ----------
         node : Node
-            Action通信に使用するROS 2ノード．
+            Action 通信に使用する ROS 2 ノード．
+        server_timeout_sec : float, optional
+            Action サーバー接続待機のタイムアウト［s］．
 
         Returns
         -------
@@ -48,52 +49,30 @@ class WhisperSpeechToText():
 
         Raises
         ------
-        RuntimeError
-            Actionサーバーへ接続できない場合．
+        ValueError
+            server_timeout_sec が正の有限値でない場合．
+        TimeoutError
+            Action サーバーへ接続できない場合．
         """
+        if not math.isfinite(server_timeout_sec) or server_timeout_sec <= 0.0:
+            raise ValueError('server_timeout_sec must be greater than zero.')
         self.__node = node
         self.__logger = node.get_logger()
-        self.__action_client = ActionClient(
-            self.__node,
-            WhisperRecongnition,
-            self.__action_name,
-            callback_group=ReentrantCallbackGroup(),
+        self.__server_timeout_sec = server_timeout_sec
+        self.__state = VoiceRecognitionState(
+            node=self.__node,
+            language='en',
+            server_timeout_sec=self.__server_timeout_sec,
+            max_duration=30.0,
+            action_name=self.__action_name,
         )
-        self.__goal_handle = None
-        self.__partial_result = ''
-
-        while not self.__action_client.wait_for_server(
-            timeout_sec=self.__server_timeout_sec
-        ):
-            self.__logger.error(
-                f'Whisper action server is unavailable: {self.__action_name}'
-            )
-            raise RuntimeError('Whisper action server is unavailable.')
-
-    def __cb_recongnition_feedback(self, feedback_message) -> None:
-        """途中認識結果を保持します．
-
-        Parameters
-        ----------
-        feedback_message : object
-            Actionクライアントが受信したFeedbackメッセージ．
-
-        Returns
-        -------
-        None
-
-        Raises
-        ------
-        AttributeError
-            Feedbackメッセージに認識結果フィールドがない場合．
-        """
-        self.__partial_result = feedback_message.feedback.partial_result
 
     @staticmethod
     def __validate_request(
         language: str,
         max_recongnition_time: float,
         minimum_scilent_time: float,
+        success_keywards: Optional[list[str]],
     ) -> None:
         """音声認識要求の引数を検証します．
 
@@ -104,7 +83,9 @@ class WhisperSpeechToText():
         max_recongnition_time : float
             最大録音時間［s］．
         minimum_scilent_time : float
-            発話後の無音判定時間［s］．
+            発話後の無音判定時間［s］（互換性維持用引数）．
+        success_keywards : Optional[list[str]]
+            成功判定キーワードリスト．
 
         Returns
         -------
@@ -113,83 +94,27 @@ class WhisperSpeechToText():
         Raises
         ------
         ValueError
-            引数がActionの制約を満たさない場合．
+            引数が制約を満たさない場合．
         """
         if language not in ('', 'en', 'ja'):
             raise ValueError("language must be '', 'en', or 'ja'.")
-        if (
-            not math.isfinite(max_recongnition_time)
-            or max_recongnition_time < WhisperSpeechToText.__minimum_recording_time_sec
-        ):
-            raise ValueError('max_recongnition_time must be at least 1.0.')
+        if not math.isfinite(max_recongnition_time) or max_recongnition_time <= 0.0:
+            raise ValueError('max_recongnition_time must be greater than zero.')
         if not math.isfinite(minimum_scilent_time) or minimum_scilent_time <= 0.0:
             raise ValueError('minimum_scilent_time must be greater than zero.')
-
-    def __send_recongnition_goal(self, goal: WhisperRecongnition.Goal) -> Optional[str]:
-        """構築済みGoalを送信して結果を待機します．
-
-        Parameters
-        ----------
-        goal : WhisperRecongnition.Goal
-            送信する音声認識Goal．
-
-        Returns
-        -------
-        Optional[str]
-            成功時の認識文，失敗時はNone．
-
-        Raises
-        ------
-        KeyboardInterrupt
-            ユーザーが認識処理を中断した場合．
-        """
-        self.__partial_result = ''
-        try:
-            send_goal_future = self.__action_client.send_goal_async(
-                goal,
-                feedback_callback=self.__cb_recongnition_feedback,
-            )
-            if not wait_future(self.__node, send_goal_future, self.__server_timeout_sec):
-                # 遅れて受理された録音要求を残さない。
-                send_goal_future.add_done_callback(self.__cancel_late_goal)
-                self.__logger.error('音声認識要求の受付がタイムアウトしました')
-                return None
-            self.__goal_handle = send_goal_future.result()
-            if self.__goal_handle is None or not self.__goal_handle.accepted:
-                self.__logger.warn('Whisper recognition goal was rejected.')
-                return None
-
-            result_future = self.__goal_handle.get_result_async()
-            if not wait_future(self.__node, result_future, goal.maximum_recording_time + 120.0):
-                self.cancel_recongnition_action()
-                self.__logger.error('音声認識結果がタイムアウトしました')
-                return None
-            result_response = result_future.result()
-            if result_response is None or not result_response.result.success:
-                message = (
-                    'no result'
-                    if result_response is None
-                    else result_response.result.message
-                )
-                self.__logger.warn(f'Whisper recognition failed: {message}')
-                return None
-            return result_response.result.result
-        except KeyboardInterrupt:
-            self.cancel_recongnition_action()
-            raise
-        except Exception as error:
-            self.__logger.error(f'Whisper recognition client failed: {error}')
-            return None
-        finally:
-            self.__goal_handle = None
+        if success_keywards is not None and not all(
+            isinstance(kw, str) for kw in success_keywards
+        ):
+            raise ValueError('success_keywards must be a list of strings.')
 
     def recongnition(
         self,
         language: str = 'ja',
         max_recongnition_time: float = 30.0,
         minimum_scilent_time: float = 5.0,
+        success_keywards: Optional[list[str]] = None,
     ) -> Optional[str]:
-        """音声認識Goalを構築して送信します．
+        """VoiceRecognitionState を用いて音声認識を実行します．
 
         Parameters
         ----------
@@ -198,12 +123,14 @@ class WhisperSpeechToText():
         max_recongnition_time : float, optional
             最大録音時間［s］．
         minimum_scilent_time : float, optional
-            発話後の無音判定時間［s］．
+            発話後の無音判定時間［s］（互換性維持用引数）．
+        success_keywards : Optional[list[str]], optional
+            成功判定として認識テキストに含まれるべきキーワード文字列のリスト．
 
         Returns
         -------
         Optional[str]
-            成功時の認識文，失敗時はNone．
+            成功時の認識文，タイムアウトまたは失敗時は None．
 
         Raises
         ------
@@ -214,48 +141,31 @@ class WhisperSpeechToText():
             language,
             max_recongnition_time,
             minimum_scilent_time,
+            success_keywards,
         )
-        goal = WhisperRecongnition.Goal()
-        goal.language = language
-        goal.minimum_recording_time = self.__minimum_recording_time_sec
-        goal.max_silence_time = minimum_scilent_time
-        goal.maximum_recording_time = max_recongnition_time
-        return self.__send_recongnition_goal(goal)
-
-    @staticmethod
-    def __cancel_late_goal(future) -> None:
-        """受付待ちの期限後に受理された録音を停止する。"""
-        if not future.cancelled() and future.exception() is None:
-            handle = future.result()
-            if handle is not None and handle.accepted:
-                handle.cancel_goal_async()
-
-    @property
-    def partial_result(self) -> str:
-        """Action フィードバックで受信した途中認識結果。"""
-        return self.__partial_result
+        state = VoiceRecognitionState(
+            node=self.__node,
+            language=language,
+            server_timeout_sec=self.__server_timeout_sec,
+            max_duration=max_recongnition_time,
+            action_name=self.__action_name,
+        )
+        userdata = smach.UserData()
+        userdata.success_keywards = (
+            list(success_keywards) if success_keywards is not None else []
+        )
+        outcome = state.execute(userdata)
+        if outcome != 'success':
+            self.__logger.warn(f'Voice recognition ended with outcome: {outcome}')
+            return None
+        return userdata.recong_text
 
     def cancel_recongnition_action(self) -> bool:
-        """実行中の音声認識Goalをキャンセルします．
+        """互換性維持のためのメソッドです．
 
         Returns
         -------
         bool
-            キャンセル要求を送信できた場合はTrue，実行中Goalがない場合はFalse．
-
-        Raises
-        ------
-        None
-            通信失敗時はFalseを返します．
+            常に False を返します．
         """
-        if self.__goal_handle is None:
-            return False
-        try:
-            cancel_future = self.__goal_handle.cancel_goal_async()
-            if not wait_future(self.__node, cancel_future, self.__server_timeout_sec):
-                return False
-            response = cancel_future.result()
-            return response is not None and bool(response.goals_canceling)
-        except Exception as error:
-            self.__logger.error(f'Whisper recognition cancellation failed: {error}')
-            return False
+        return False

@@ -60,17 +60,17 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      target: desktop
+      platforms:
+        - linux/amd64
       args:
         # DO NOT EDIT
         - USERNAME=${USER}
         - GROUPNAME=${USER}
         - PASSWORD
-        - ARCH=amd64
-        - CTRANSLATE_ARCH=amd64
         - TARGET=katana
         # Arch settings
-        - WORKSPACE_TYPE=desktop
-        - CUDA_ARCHITECTURES=86
+        - GPU_ARCHTECTURE=86
   
   erasers_g1:
     image: erasers_g1:g1
@@ -132,14 +132,13 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      target: base
+      platforms:
+        - linux/arm64
       args:
         # DO NOT EDIT
         - L4T_VERSION=36.4
         - USERNAME=${USER}
         - GROUPNAME=${USER}
         - PASSWORD=123
-        # Arch settings
-        - ARCH=arm64
-        - CTRANSLATE_ARCH=jetson
         - TARGET=g1
-        - WORKSPACE_TYPE=base

@@ -1,115 +1,172 @@
-# Basic environment values
-ARG ARCH=amd64
-ARG CTRANSLATE_ARCH=amd64
+# General Arguments
+ARG TARGET=katana
+ARG OS=22.04
+ARG ROS=humble
+# Jetson Arguments
 ARG L4T_VERSION=36.4
-ARG TARGET=g1
-ARG WORKSPACE_TYPE=base
-# voicevox values
+ARG JETSON_SOC=t234
+# GPU Arguments (for katana only)
+ARG USE_NVIDIA=true
+ARG CUDA_VERSION=12.8
+ARG CUDNN_VERSION=9
+ARG GPU_ARCHTECTURE=86
+# Onnxruntime Arguments
+ARG ONNXRUNTIME_VERSION=1.22.1
+# Voicevox Arguments
 ARG VOICEVOX_VERSION=0.17.0
 ARG VOICEVOX_ONNXRUNTIME_VERSION=1.23.2
 ARG OPEN_JTALK_VERSION=1.11.1
 ARG OPEN_JTALK_DICT_VERSION=1.11
+# Voice recognition
+ARG WHISPER_MODEL=faster-whisper-medium
 
 
-# base images
-FROM gai313/ros2:humble.jetson.t234.r36.4.runtime AS g1-36.4
-FROM gai313/ros2:humble.amd64.cuda12.8.cudnn9.toolkit AS katana-amd64
+# ==================
+# Ubuntu base images
+# ==================
+FROM --platform=$BUILDPLATFORM gai313/ubuntu:${OS}.${BUILDARCH} AS base_download
+FROM gai313/ubuntu:${OS}.${TARGETARCH} AS base_build
 
-
-# ===========
-# katana base
-# ===========
-FROM katana-${ARCH} AS katana-base
-# install realsense sdk
-USER root
-RUN mkdir -p /etc/apt/keyrings &&\
-    curl -sSf https://librealsense.realsenseai.com/Debian/librealsenseai.asc | gpg --dearmor | sudo tee /etc/apt/keyrings/librealsenseai.gpg > /dev/null &&\
-    echo "deb [signed-by=/etc/apt/keyrings/librealsenseai.gpg] https://librealsense.realsenseai.com/Debian/apt-repo $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/librealsense.list &&\
-    apt update
-# Add user
-ARG USERNAME
-ARG GROUPNAME
-ARG UID=1000
-ARG GID=1000
-ARG PASSWORD
-RUN groupadd -g $GID $GROUPNAME &&\
-    useradd -m -s /bin/bash -u $UID -g $GID -G sudo $USERNAME &&\
-    echo $USERNAME:$PASSWORD | chpasswd
-# Build LiVOX SDK
-USER $USERNAME
-WORKDIR /home/${USERNAME}
-RUN git clone https://github.com/Livox-SDK/Livox-SDK2.git
-USER root
-RUN cd Livox-SDK2 && mkdir build && cd build && cmake .. && make -j && sudo make install
-# Download depends
-WORKDIR /home/${USERNAME}/colcon_ws
-USER $USERNAME
-COPY depends.repos depends.repos
-RUN vcs import . < depends.repos
-# Optimize pointcloud_to_2dmap for the ROS Humble/PCL toolchain
-RUN sed -i 's/boost::make_shared<pcl::PointCloud<pcl::PointXYZ>>()/pcl::make_shared<pcl::PointCloud<pcl::PointXYZ>>()/' \
-    ./thirdparty/pointcloud_to_2dmap/src/pointcloud_to_2dmap.cpp && \
-    sed -i 's/${CV_INCLUDE_DIRS}/${OpenCV_INCLUDE_DIRS}/g' \
-    ./thirdparty/pointcloud_to_2dmap/CMakeLists.txt
-# COPY amcl2 code
-COPY assets/emcl2_node.cpp ./thirdparty/emcl2/src/emcl2_node.cpp
-
-
-# =============
+# ==================
 # g1 base image
-# =============
-FROM g1-${L4T_VERSION} AS g1-base
-# Fix OpenCV Version
+# ==================
+FROM gai313/jetson:l4t-${L4T_VERSION}.soc-${JETSON_SOC}-runtime-pytorch AS g1_base_nvidia_is_true
+
+# =====================
+# katana base image
+# =====================
+FROM gai313/ros:${ROS}.amd64                                                   AS katana_base_nvidia_is_false
+FROM gai313/ros:${ROS}.amd64.cuda${CUDA_VERSION}-cudnn${CUDNN_VERSION}-runtime AS katana_base_nvidia_is_true
+
+# =======================
+# ONNXRUNTIME base image
+# =======================
+FROM gai313/onnxruntime:jetson.l4t-${L4T_VERSION}.soc-${JETSON_SOC}.${ONNXRUNTIME_VERSION}-cuda-tensorrt          AS g1_onnxruntime_nvidia_is_true
+FROM gai313/onnxruntime:amd64.${ONNXRUNTIME_VERSION}                                                              AS katana_onnxruntime_nvidia_is_false
+FROM gai313/onnxruntime:amd64.${ONNXRUNTIME_VERSION}-cuda${CUDA_VERSION}-cudnn${CUDNN_VERSION}-${GPU_ARCHTECTURE} AS katana_onnxruntime_nvidia_is_true
+FROM ${TARGET}_onnxruntime_nvidia_is_${USE_NVIDIA} AS onnxruntime
+
+# =======================
+# CTranslate2 base image
+# =======================
+FROM gai313/jetson:l4t-${L4T_VERSION}.soc-${JETSON_SOC}-devel                  AS g1_ctranslate2_nvidia_is_true
+FROM gai313/ubuntu:${OS}.amd64                                                 AS katana_ctranslate2_nvidia_is_false
+FROM gai313/ubuntu:${OS}.amd64.cuda${CUDA_VERSION}-cudnn${CUDNN_VERSION}-devel AS katana_ctranslate2_nvidia_is_true
+
+
+# ============
+# g1 base
+# ============
+FROM g1_base_nvidia_is_${USE_NVIDIA} AS g1_base
+# Hold opencv version
 RUN apt-get update && apt-get install -y --allow-downgrades \
     libopencv-dev=4.5.4+dfsg-9ubuntu4 \
     && apt-mark hold libopencv-dev rsync &&\
     rm -rf /var/lib/apt/lists/*
-# install realsense sdk
-USER root
+# Install ROS2
+ARG ROS
+RUN export ROS_APT_SOURCE_VERSION=$(curl -s https://api.github.com/repos/ros-infrastructure/ros-apt-source/releases/latest | grep -F "tag_name" | awk -F\" '{print $4}') &&\
+    curl -L -o /tmp/ros2-apt-source.deb "https://github.com/ros-infrastructure/ros-apt-source/releases/download/${ROS_APT_SOURCE_VERSION}/ros2-apt-source_${ROS_APT_SOURCE_VERSION}.$(. /etc/os-release && echo $VERSION_CODENAME)_all.deb" &&\
+    apt-get install -y /tmp/ros2-apt-source.deb &&\
+    apt-get update && apt-get upgrade -y &&\
+    apt-get install -y ros-${ROS}-ros-base ros-${ROS}-rmw-fastrtps-cpp ros-${ROS}-rmw-cyclonedds-cpp ros-${ROS}-rosbag2-storage-mcap ros-dev-tools &&\
+    python3 -m pip install $([ "$(. /etc/os-release && echo ${VERSION_ID%%.*})" -ge 23 ] && echo "--break-system-packages") "setuptools<80.0.0" &&\
+    rosdep init && \
+    rm -rf /var/lib/apt/lists/*
+# Install RealSense SDK apt repo
 RUN mkdir -p /etc/apt/keyrings &&\
-    curl -sSf https://librealsense.realsenseai.com/Debian/librealsenseai.asc | gpg --dearmor | sudo tee /etc/apt/keyrings/librealsenseai.gpg > /dev/null &&\
-    echo "deb [signed-by=/etc/apt/keyrings/librealsenseai.gpg] https://librealsense.realsenseai.com/Debian/apt-repo $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/librealsense.list &&\
-    apt update
+    curl -sSf https://librealsense.realsenseai.com/Debian/librealsenseai.asc | gpg --dearmor | tee /etc/apt/keyrings/librealsenseai.gpg > /dev/null &&\
+    echo "deb [signed-by=/etc/apt/keyrings/librealsenseai.gpg] https://librealsense.realsenseai.com/Debian/apt-repo $(lsb_release -cs) main" | tee /etc/apt/sources.list.d/librealsense.list &&\
+    apt-get update &&\
+    rm -rf /var/lib/apt/lists/*
+# ROS settings
+RUN echo ". /opt/ros/${ROS}/setup.bash" >> /etc/skel/.bashrc &&\
+    echo ". /opt/ros/${ROS}/setup.bash" >> /root/.bashrc &&\
+    echo ". ~/colcon_ws/install/setup.bash" >> /etc/skel/.bashrc &&\
+    echo ". /usr/share/colcon_argcomplete/hook/colcon-argcomplete.bash" >> /etc/skel/.bashrc &&\
+    echo ". /usr/share/colcon_cd/function/colcon_cd.sh" >> /etc/skel/.bashrc &&\
+    echo "export _colcon_cd_root=~/colcon_ws" >> /etc/skel/.bashrc &&\
+    mkdir -p /etc/skel/colcon_ws/src
 # Add user
 ARG USERNAME
 ARG GROUPNAME
 ARG UID=1000
 ARG GID=1000
 ARG PASSWORD
+
 RUN groupadd -g $GID $GROUPNAME &&\
     useradd -m -s /bin/bash -u $UID -g $GID -G sudo $USERNAME &&\
     echo $USERNAME:$PASSWORD | chpasswd
-# Build LiVOX SDK
+# Build Livox SDK2
 USER $USERNAME
 WORKDIR /home/${USERNAME}
 RUN git clone https://github.com/Livox-SDK/Livox-SDK2.git
 USER root
-RUN cd Livox-SDK2 && mkdir build && cd build && cmake .. && make -j && sudo make install
+RUN cd Livox-SDK2 && mkdir build && cd build && cmake .. && make -j && make install && rm -rf /home/${USERNAME}/Livox-SDK2
 # Download depends
-WORKDIR /home/${USERNAME}/colcon_ws
 USER $USERNAME
-COPY depends.repos depends.repos
+WORKDIR /home/${USERNAME}/colcon_ws
+COPY --chown=${USERNAME}:${GROUPNAME} depends.repos depends.repos
 RUN vcs import . < depends.repos
 # Optimize pointcloud_to_2dmap for the ROS Humble/PCL toolchain
 RUN sed -i 's/boost::make_shared<pcl::PointCloud<pcl::PointXYZ>>()/pcl::make_shared<pcl::PointCloud<pcl::PointXYZ>>()/' \
     ./thirdparty/pointcloud_to_2dmap/src/pointcloud_to_2dmap.cpp && \
     sed -i 's/${CV_INCLUDE_DIRS}/${OpenCV_INCLUDE_DIRS}/g' \
     ./thirdparty/pointcloud_to_2dmap/CMakeLists.txt
-# COPY amcl2 code
-COPY assets/emcl2_node.cpp ./thirdparty/emcl2/src/emcl2_node.cpp
+# COPY emcl2 code
+COPY --chown=${USERNAME}:${GROUPNAME} assets/emcl2_node.cpp ./thirdparty/emcl2/src/emcl2_node.cpp
+
+
+# ============
+# katana base
+# ============
+FROM katana_base_nvidia_is_${USE_NVIDIA} AS katana_base
+
+# Install RealSense SDK apt repo
+USER root
+RUN mkdir -p /etc/apt/keyrings &&\
+    curl -sSf https://librealsense.realsenseai.com/Debian/librealsenseai.asc | gpg --dearmor | tee /etc/apt/keyrings/librealsenseai.gpg > /dev/null &&\
+    echo "deb [signed-by=/etc/apt/keyrings/librealsenseai.gpg] https://librealsense.realsenseai.com/Debian/apt-repo $(lsb_release -cs) main" | tee /etc/apt/sources.list.d/librealsense.list &&\
+    apt-get update &&\
+    rm -rf /var/lib/apt/lists/*
+# Add user
+ARG USERNAME
+ARG GROUPNAME
+ARG UID=1000
+ARG GID=1000
+ARG PASSWORD
+
+RUN groupadd -g $GID $GROUPNAME &&\
+    useradd -m -s /bin/bash -u $UID -g $GID -G sudo $USERNAME &&\
+    echo $USERNAME:$PASSWORD | chpasswd
+# Build Livox SDK2
+USER $USERNAME
+WORKDIR /home/${USERNAME}
+RUN git clone https://github.com/Livox-SDK/Livox-SDK2.git
+USER root
+RUN cd Livox-SDK2 && mkdir build && cd build && cmake .. && make -j && make install && rm -rf /home/${USERNAME}/Livox-SDK2
+# Download depends
+USER $USERNAME
+WORKDIR /home/${USERNAME}/colcon_ws
+COPY --chown=${USERNAME}:${GROUPNAME} depends.repos depends.repos
+RUN vcs import . < depends.repos
+# Optimize pointcloud_to_2dmap for the ROS Humble/PCL toolchain
+RUN sed -i 's/boost::make_shared<pcl::PointCloud<pcl::PointXYZ>>()/pcl::make_shared<pcl::PointCloud<pcl::PointXYZ>>()/' \
+    ./thirdparty/pointcloud_to_2dmap/src/pointcloud_to_2dmap.cpp && \
+    sed -i 's/${CV_INCLUDE_DIRS}/${OpenCV_INCLUDE_DIRS}/g' \
+    ./thirdparty/pointcloud_to_2dmap/CMakeLists.txt
+# COPY emcl2 code
+COPY --chown=${USERNAME}:${GROUPNAME} assets/emcl2_node.cpp ./thirdparty/emcl2/src/emcl2_node.cpp
 
 
 # ====================
 # Model Download
 # ====================
-FROM gai313/ubuntu:22.04.amd64 AS modeldownloader-amd64
-FROM gai313/ubuntu:22.04.arm64 AS modeldownloader-arm64
-FROM modeldownloader-${ARCH} AS modeldownloader
-
-# Download openpose weighgt
+FROM base_download AS model_download
+# Download openpose weight
 RUN mkdir -p /tmp/lightweight_openpose && wget -O /tmp/lightweight_openpose/lightweight_openpose.pth https://download.01.org/opencv/openvino_training_extensions/models/human_pose_estimation/checkpoint_iter_370000.pth
 # Download Whisper model
-ARG WHISPER_MODEL=faster-whisper-medium
+ARG WHISPER_MODEL
 RUN git clone https://huggingface.co/Systran/${WHISPER_MODEL} /tmp/whisper
 # Download Depth Model
 RUN set -eux; \
@@ -126,7 +183,6 @@ RUN set -eux; \
         -xzf /tmp/hitnet_resources.tar.gz \
         -C /tmp/hitnet; \
     rm -f /tmp/hitnet_resources.tar.gz
-
 # Download YOLO26 Models (Pose & Seg)
 RUN set -eux; \
     for MODEL in yolo26l-pose.pt yolo26l-seg.pt; do \
@@ -145,14 +201,16 @@ RUN set -eux; \
         test -s "/tmp/${MODEL}"; \
     done; \
     ls -lh /tmp/yolo26*.pt
+# set depends
+WORKDIR /tmp/ws
+COPY src ./src
+RUN mkdir -p /out && find src -name "package.xml" -exec cp --parents {} /out/ \;
 
 
 # ====================
 # Voicevox Wheel Build
 # ====================
-FROM gai313/ubuntu:22.04.amd64 AS voicevox-amd64
-FROM gai313/ubuntu:22.04.arm64 AS voicevox-arm64
-FROM voicevox-${ARCH} AS voicevox
+FROM base_build AS voicevox_wheel_build
 ARG VOICEVOX_VERSION
 
 # install build dependencies
@@ -186,7 +244,6 @@ RUN git clone \
     --branch "${VOICEVOX_VERSION}" \
     --depth 1 \
     https://github.com/VOICEVOX/voicevox_core.git
-
 WORKDIR /voicevox_core
 # set version
 RUN cargo install cargo-edit \
@@ -212,10 +269,7 @@ RUN rm -rf target/wheels &&\
 # =====================
 # Voicevox VVM Download
 # =====================
-# vvm download environment base images
-FROM gai313/ubuntu:22.04.amd64 AS vvm-amd64
-FROM gai313/ubuntu:22.04.arm64 AS vvm-arm64
-FROM vvm-${ARCH} AS vvm
+FROM base_download AS voicevox_vvm_download
 ARG VOICEVOX_VERSION
 
 # install build dependencies
@@ -247,7 +301,7 @@ RUN set -eux; \
             --output "/vvm/${FILE}"; \
     done
 RUN set -eux; \
-    VVM_BASE_URL="https://github.com/VOICEVOX/voicevox_vvm/releases/download/0.17.0"; \
+    VVM_BASE_URL="https://github.com/VOICEVOX/voicevox_vvm/releases/download/${VOICEVOX_VERSION}"; \
     \
     curl \
         --fail \
@@ -286,13 +340,7 @@ RUN set -eux; \
 # =============================
 # Voicevox OnnxRuntime Download
 # =============================
-# runtime dependency download environment
-FROM gai313/ubuntu:22.04.amd64 AS vv_onnxruntime-amd64
-FROM gai313/ubuntu:22.04.arm64 AS vv_onnxruntime-arm64
-FROM vv_onnxruntime-${ARCH} AS vv_onnxruntime
-ARG VOICEVOX_ONNXRUNTIME_VERSION
-ARG OPEN_JTALK_VERSION
-ARG OPEN_JTALK_DICT_VERSION
+FROM base_download AS voicevox_onnxruntime
 
 # install download / extract dependencies
 RUN apt-get update && \
@@ -302,11 +350,14 @@ RUN apt-get update && \
         tar \
         gzip && \
     rm -rf /var/lib/apt/lists/*
-
+ARG TARGETARCH
+ARG VOICEVOX_ONNXRUNTIME_VERSION
+ARG OPEN_JTALK_VERSION
+ARG OPEN_JTALK_DICT_VERSION
 RUN set -eux; \
     mkdir -p /onnxruntime; \
     \
-    case "$(dpkg --print-architecture)" in \
+    case "${TARGETARCH}" in \
         amd64) \
             ORT_ARCH="x64"; \
             ;; \
@@ -314,13 +365,20 @@ RUN set -eux; \
             ORT_ARCH="arm64"; \
             ;; \
         *) \
-            echo "ERROR: Unsupported architecture for VOICEVOX ONNX Runtime: $(dpkg --print-architecture)" >&2; \
+            echo "ERROR: Unsupported architecture for VOICEVOX ONNX Runtime: ${TARGETARCH}" >&2; \
             exit 1; \
             ;; \
     esac; \
     \
     ORT_FILE="voicevox_onnxruntime-linux-${ORT_ARCH}-${VOICEVOX_ONNXRUNTIME_VERSION}.tgz"; \
     ORT_URL="https://github.com/VOICEVOX/onnxruntime-builder/releases/download/voicevox_onnxruntime-${VOICEVOX_ONNXRUNTIME_VERSION}/${ORT_FILE}"; \
+    \
+    echo "============================================================"; \
+    echo "Downloading VOICEVOX ONNX Runtime ${VOICEVOX_ONNXRUNTIME_VERSION}"; \
+    echo "Architecture : ${TARGETARCH}"; \
+    echo "ORT arch     : ${ORT_ARCH}"; \
+    echo "${ORT_URL}"; \
+    echo "============================================================"; \
     \
     curl \
         --fail \
@@ -348,11 +406,17 @@ RUN set -eux; \
     \
     echo "VOICEVOX ONNX Runtime successfully installed."; \
     find /onnxruntime -maxdepth 2 -type f -o -type l
+
 RUN set -eux; \
     mkdir -p /dict; \
     \
     DICT_FILE="open_jtalk_dic_utf_8-${OPEN_JTALK_DICT_VERSION}.tar.gz"; \
     DICT_URL="https://github.com/r9y9/open_jtalk/releases/download/v${OPEN_JTALK_VERSION}/${DICT_FILE}"; \
+    \
+    echo "============================================================"; \
+    echo "Downloading Open JTalk dictionary ${OPEN_JTALK_DICT_VERSION}"; \
+    echo "${DICT_URL}"; \
+    echo "============================================================"; \
     \
     curl \
         --fail \
@@ -384,18 +448,16 @@ RUN set -eux; \
         "/dict/open_jtalk_dic_utf_8-${OPEN_JTALK_DICT_VERSION}/"
 
 
-
 # =================
 # CTranslate2 Build
 # =================
-FROM gai313/ubuntu:22.04.amd64.cuda12.8.cudnn9.toolkit AS ctranslate2-amd64
-FROM gai313/ubuntu:22.04.arm64 AS ctranslate2-arm64
-FROM g1-base AS ctranslate2-jetson
-
-FROM ctranslate2-${CTRANSLATE_ARCH} AS ctranslate2
-
+FROM ${TARGET}_ctranslate2_nvidia_is_${USE_NVIDIA} AS ctranslate2
+ARG TARGET
+ARG GPU_ARCHTECTURE=86
+# get latest cmake repositories
+RUN wget -O - https://apt.kitware.com/keys/kitware-archive-latest.asc 2>/dev/null | gpg --dearmor - | tee /usr/share/keyrings/kitware-archive-keyring.gpg >/dev/null &&\
+    echo "deb [signed-by=/usr/share/keyrings/kitware-archive-keyring.gpg] https://apt.kitware.com/ubuntu/ $(. /etc/os-release && echo $VERSION_CODENAME) main" | tee /etc/apt/sources.list.d/kitware.list >/dev/null
 # install build tools
-USER root
 RUN apt-get update &&\
     apt-get install -y \
         cmake \
@@ -407,13 +469,18 @@ RUN apt-get update &&\
         build-essential \
     &&\
     rm -rf /var/lib/apt/lists/*
-RUN git clone --recursive https://github.com/OpenNMT/CTranslate2.git /CTranslate2
-WORKDIR /CTranslate2
+RUN git clone --recursive https://github.com/OpenNMT/CTranslate2.git
+WORKDIR CTranslate2
 RUN set -eux; \
-    CMAKE_FLAGS="-DWITH_MKL=OFF -DOPENMP_RUNTIME=NONE"; \
+    CMAKE_FLAGS="-DWITH_MKL=OFF -DOPENMP_RUNTIME=NONE -DCMAKE_POLICY_VERSION_MINIMUM=3.5"; \
     if [ -d /usr/local/cuda ]; then \
         echo "CUDA directory detected; forcing CUDA and cuDNN support for CTranslate2."; \
-        CMAKE_FLAGS="${CMAKE_FLAGS} -DWITH_CUDA=ON -DWITH_CUDNN=ON"; \
+        if [ "${TARGET}" = "g1" ]; then \
+            CT2_CUDA_ARCH="87"; \
+        else \
+            CT2_CUDA_ARCH="${GPU_ARCHTECTURE}"; \
+        fi; \
+        CMAKE_FLAGS="${CMAKE_FLAGS} -DWITH_CUDA=ON -DWITH_CUDNN=ON -DCMAKE_CUDA_ARCHITECTURES=${CT2_CUDA_ARCH}"; \
     else \
         echo "CUDA not detected; building CPU-only CTranslate2."; \
         CMAKE_FLAGS="${CMAKE_FLAGS} -DWITH_CUDA=OFF -DWITH_CUDNN=OFF"; \
@@ -428,18 +495,21 @@ RUN pip3 install -r python/install_requirements.txt &&\
 # ==========
 # GLIM build
 # ==========
-FROM gai313/ros2:humble.amd64.cuda12.8.cudnn9.toolkit AS glim-amd64
-FROM gai313/ubuntu:22.04.arm64 AS glim-arm64
-FROM g1-base AS glim-jetson
-
-FROM glim-${CTRANSLATE_ARCH} AS glim
-ARG CUDA_ARCHITECTURES=87
+FROM ${TARGET}_ctranslate2_nvidia_is_${USE_NVIDIA} AS glim
+ARG TARGET
+ARG ROS
+ARG GPU_ARCHTECTURE=86
 USER root
 
-# Install build dependencies for GLIM and submodules
-RUN apt-get update && apt-get install -y \
-    --no-install-recommends \
+# Install ROS2 base for GLIM build if not present
+RUN apt-get update && apt-get install -y --no-install-recommends curl gnupg lsb-release && \
+    export ROS_APT_SOURCE_VERSION=$(curl -s https://api.github.com/repos/ros-infrastructure/ros-apt-source/releases/latest | grep -F "tag_name" | awk -F\" '{print $4}') && \
+    curl -L -o /tmp/ros2-apt-source.deb "https://github.com/ros-infrastructure/ros-apt-source/releases/download/${ROS_APT_SOURCE_VERSION}/ros2-apt-source_${ROS_APT_SOURCE_VERSION}.$(. /etc/os-release && echo $VERSION_CODENAME)_all.deb" && \
+    apt-get install -y /tmp/ros2-apt-source.deb && \
+    rm -f /tmp/ros2-apt-source.deb && \
+    apt-get update && apt-get install -y --no-install-recommends \
     --allow-downgrades \
+    ros-${ROS}-ros-base \
     build-essential \
     cmake \
     git \
@@ -453,8 +523,8 @@ RUN apt-get update && apt-get install -y \
     libomp-dev \
     libpng-dev \
     libspdlog-dev \
-    libopencv-dev=4.5.4+dfsg-9ubuntu4 &&\
-    apt-mark hold libopencv-dev rsync &&\
+    libopencv-dev=4.5.4+dfsg-9ubuntu4 && \
+    apt-mark hold libopencv-dev rsync && \
     rm -rf /var/lib/apt/lists/*
 
 ENV CUDA_HOME=/usr/local/cuda
@@ -483,26 +553,43 @@ RUN git clone --recursive --depth 1 https://github.com/koide3/iridescence.git &&
     cmake --install iridescence/build && \
     rm -rf iridescence
 # gtsam_points
-RUN git clone --depth 1 https://github.com/koide3/gtsam_points.git && \
+RUN set -eux; \
+    if [ "${TARGET}" = "g1" ]; then \
+        GLIM_CUDA_ARCH="87"; \
+    else \
+        GLIM_CUDA_ARCH="${GPU_ARCHTECTURE}"; \
+    fi; \
+    if [ -d /usr/local/cuda ]; then \
+        CUDA_OPTS="-DBUILD_WITH_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=${GLIM_CUDA_ARCH} -DCUDAToolkit_ROOT=/usr/local/cuda"; \
+    else \
+        CUDA_OPTS="-DBUILD_WITH_CUDA=OFF"; \
+    fi; \
+    git clone --depth 1 https://github.com/koide3/gtsam_points.git && \
     cmake -S gtsam_points -B gtsam_points/build \
         -DCMAKE_BUILD_TYPE=Release \
-        -DBUILD_WITH_CUDA=ON \
-        -DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCHITECTURES} \
-        -DBUILD_WITH_MARCH_NATIVE=OFF \
-        -DCUDAToolkit_ROOT=/usr/local/cuda && \
+        ${CUDA_OPTS} \
+        -DBUILD_WITH_MARCH_NATIVE=OFF && \
     cmake --build gtsam_points/build -j$(nproc) && \
     cmake --install gtsam_points/build && \
     rm -rf gtsam_points
 # glim standalone core
-RUN . /opt/ros/humble/setup.bash && \
+RUN set -eux; \
+    if [ "${TARGET}" = "g1" ]; then \
+        GLIM_CUDA_ARCH="87"; \
+    else \
+        GLIM_CUDA_ARCH="${GPU_ARCHTECTURE}"; \
+    fi; \
+    if [ -d /usr/local/cuda ]; then \
+        CUDA_OPTS="-DBUILD_WITH_CUDA=ON -DBUILD_WITH_VIEWER=ON -DCMAKE_CUDA_ARCHITECTURES=${GLIM_CUDA_ARCH} -DCUDAToolkit_ROOT=/usr/local/cuda"; \
+    else \
+        CUDA_OPTS="-DBUILD_WITH_CUDA=OFF -DBUILD_WITH_VIEWER=ON"; \
+    fi; \
+    set +u && . /opt/ros/${ROS}/setup.bash && set -u && \
     git clone --depth 1 https://github.com/koide3/glim.git && \
     cmake -S glim -B glim/build \
         -DCMAKE_BUILD_TYPE=Release \
-        -DBUILD_WITH_CUDA=ON \
-        -DBUILD_WITH_VIEWER=ON \
-        -DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCHITECTURES} \
-        -DBUILD_WITH_MARCH_NATIVE=OFF \
-        -DCUDAToolkit_ROOT=/usr/local/cuda && \
+        ${CUDA_OPTS} \
+        -DBUILD_WITH_MARCH_NATIVE=OFF && \
     cmake --build glim/build -j$(nproc) && \
     cmake --install glim/build && \
     rm -rf glim /tmp/glim_build
@@ -511,13 +598,13 @@ RUN . /opt/ros/humble/setup.bash && \
 # =========================
 # eR@sers G1 Workspace base
 # =========================
-FROM ${TARGET}-base AS base
-
+FROM ${TARGET}_base AS base
 # resolve depends
+ARG ROS
 USER $USERNAME
-COPY src ./src
+COPY --from=model_download /out/src ./src
 USER root
-RUN . /opt/ros/humble/setup.bash &&\
+RUN . /opt/ros/${ROS}/setup.bash &&\
     apt-get update &&\
     rosdep update --rosdistro=$ROS_DISTRO &&\
     rosdep install -y -i --from-path . \
@@ -529,53 +616,26 @@ RUN . /opt/ros/humble/setup.bash &&\
         --skip-keys unitree_sdk2 \
         --skip-keys unitree_ros2 &&\
     rm -rf /var/lib/apt/lists/*
-
-
-# ============================
-# eR@sers G1 Workspace Desktop
-# ============================
-FROM ${TARGET}-base AS desktop
-# resolve depends
-USER $USERNAME
-COPY src ./src
-USER root
-RUN . /opt/ros/humble/setup.bash &&\
-    apt-get update &&\
-    rosdep update --rosdistro=$ROS_DISTRO &&\
-    rosdep install -y -i --from-path . \
-        --skip-keys pointcloud_to_2dmap \
-        --skip-keys glim \
-        --skip-keys glim_ros \
-        --skip-keys unitree_sdk2 \
-        --skip-keys unitree_ros2 &&\
-    rm -rf /var/lib/apt/lists/*
-USER $USERNAME
-
-
-# ==========================
-# Merge eR@sers G1 Workspace
-# ==========================
-FROM ${WORKSPACE_TYPE} AS g1_ws
 # install Python requirements
 USER $USERNAME
 RUN mkdir -p voicevox/vvm voicevox/onnxruntime voicevox/dict
 # COPY materials
-COPY ./requirements.txt ./requirements.txt 
-COPY --from=voicevox /voicevox_core/target/wheels/*.whl ./voicevox
-COPY --from=vvm /vvm/ ./voicevox/vvm/
-COPY --from=vv_onnxruntime /onnxruntime/ ./voicevox/onnxruntime/
-COPY --from=vv_onnxruntime /dict/ ./voicevox/dict/
-COPY --from=ctranslate2 /usr/local/lib/libctranslate2* /usr/local/lib/
-COPY --from=ctranslate2 /usr/local/include/ctranslate2/ /usr/local/include/ctranslate2/
-COPY --from=ctranslate2 /CTranslate2/python /tmp/ctranslate2/python
-COPY --from=modeldownloader /tmp/hitnet /tmp/hitnet
-COPY --from=modeldownloader /tmp/whisper /tmp/whisper
-COPY --from=modeldownloader /tmp/lightweight_openpose/lightweight_openpose.pth /tmp/lightweight_openpose/lightweight_openpose.pth
-COPY --from=modeldownloader /tmp/yolo26l-pose.pt /tmp/yolo26l-pose.pt
-COPY --from=modeldownloader /tmp/yolo26l-seg.pt /tmp/yolo26l-seg.pt
-COPY ./onnxruntime/build/Linux/Release/libonnxruntime*.so* /usr/local/lib/
-COPY ./onnxruntime/include/onnxruntime /usr/local/include/onnxruntime
-COPY ./onnxruntime/build /tmp/onnxruntime
+COPY ./requirements.txt               ./requirements.txt
+COPY --from=voicevox_wheel_build      /voicevox_core/target/wheels/*.whl ./voicevox
+COPY --from=voicevox_vvm_download     /vvm/ ./voicevox/vvm/
+COPY --from=voicevox_onnxruntime      /onnxruntime/ ./voicevox/onnxruntime/
+COPY --from=voicevox_onnxruntime      /dict/ ./voicevox/dict/
+COPY --from=ctranslate2               /usr/local/lib/libctranslate2* /usr/local/lib/
+COPY --from=ctranslate2               /usr/local/include/ctranslate2/ /usr/local/include/ctranslate2/
+COPY --from=ctranslate2               /CTranslate2/python /tmp/ctranslate2/python
+COPY --from=model_download            /tmp/hitnet /tmp/hitnet
+COPY --from=model_download            /tmp/whisper /tmp/whisper
+COPY --from=model_download            /tmp/lightweight_openpose/lightweight_openpose.pth /tmp/lightweight_openpose/lightweight_openpose.pth
+COPY --from=model_download            /tmp/yolo26l-pose.pt /tmp/yolo26l-pose.pt
+COPY --from=model_download            /tmp/yolo26l-seg.pt /tmp/yolo26l-seg.pt
+COPY --from=onnxruntime               /tmp/onnxruntime/build/Linux/Release/libonnxruntime*.so* /usr/local/lib/
+COPY --from=onnxruntime               /tmp/onnxruntime/include/onnxruntime /usr/local/include/onnxruntime
+COPY --from=onnxruntime               /tmp/onnxruntime/build /tmp/onnxruntime
 # GLIM artifacts (GTSAM, iridescence, gtsam_points, GLIM core & plugins)
 COPY --from=glim /usr/local/lib/ /usr/local/lib/
 COPY --from=glim /usr/local/include/ /usr/local/include/
@@ -588,6 +648,29 @@ USER $USERNAME
 RUN pip install voicevox/*.whl &&\
     pip install -r requirements.txt &&\
     pip uninstall -y onnxruntime && \
-    pip install --no-deps /tmp/onnxruntime/Linux/Release/dist/*.whl && \
+    pip install --force-reinstall --no-deps /tmp/onnxruntime/Linux/Release/dist/*.whl && \
     pip install --force-reinstall --no-deps /tmp/ctranslate2/python/dist/*.whl
+CMD ["/bin/bash"]
+
+
+# ============================
+# eR@sers G1 Workspace desktop
+# ============================
+FROM base AS desktop
+# resolve depends
+ARG ROS
+USER $USERNAME
+COPY --from=model_download /out/src ./src
+USER root
+RUN . /opt/ros/${ROS}/setup.bash &&\
+    apt-get update &&\
+    rosdep update --rosdistro=$ROS_DISTRO &&\
+    rosdep install -y -i --from-path . \
+        --skip-keys pointcloud_to_2dmap \
+        --skip-keys glim \
+        --skip-keys glim_ros \
+        --skip-keys unitree_sdk2 \
+        --skip-keys unitree_ros2 &&\
+    rm -rf /var/lib/apt/lists/*
+USER $USERNAME
 CMD ["/bin/bash"]

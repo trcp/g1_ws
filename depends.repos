@@ -67,3 +67,11 @@ repositories:
         type: git
         url: https://github.com/GAI-313/voicevox_ros2.git
         version: humble
+
+    # Voice recognition
+    thirdparty/nakalab_whisper_ros2:
+        type: git
+        url: https://github.com/GAI-313/nakalab_whisper_ros2.git
+        version: humble
+
+    # Text to speech

@@ -75,6 +75,7 @@ def generate_launch_description():
     ah_path = LaunchConfiguration('ah_path')
     dx_path = LaunchConfiguration('dx_path')
     device = LaunchConfiguration('device')
+    whisper_language = LaunchConfiguration('whisper_language')
     mic_network_interface = LaunchConfiguration('mic_network_interface')
     use_person_pose = LaunchConfiguration('use_person_pose')
     person_sensor_fusion = LaunchConfiguration('person_sensor_fusion')
@@ -138,6 +139,11 @@ def generate_launch_description():
         description='Whisper の推論デバイス',
         choices=['cpu', 'cuda'],
     )
+    declare_whisper_language = DeclareLaunchArgument(
+        'whisper_language',
+        default_value='en',
+        description='Default recognition language code for nakalab_whisper_ros2.',
+    )
     declare_mic_network_interface = DeclareLaunchArgument(
         'mic_network_interface',
         default_value='',
@@ -177,6 +183,7 @@ def generate_launch_description():
     ld.add_action(declare_ah_path)
     ld.add_action(declare_dx_path)
     ld.add_action(declare_device)
+    ld.add_action(declare_whisper_language)
     ld.add_action(declare_mic_network_interface)
     ld.add_action(declare_use_person_pose)
     ld.add_action(declare_person_sensor_fusion)
@@ -371,13 +378,19 @@ def generate_launch_description():
         executable='bringup',
         emulate_tty=True
     )
-    whisper_node = Node(
-        package='erasers_g1_api',
-        executable='whisper_node',
-        name='whisper_node',
-        parameters=[{'device': device}],
-        output='screen',
+    nakalab_whisper_ros2_node = Node(
+        package='nakalab_whisper_ros2',
+        executable='nakalab_whisper_ros2',
+        name='nakalab_whisper_ros2',
         emulate_tty=True,
+        output='screen',
+        parameters=[
+            {
+                'device': device,
+                'default_language': whisper_language,
+            }
+        ],
+        remappings=[('audio', '/mic_data')],
     )
     person_pose_remappings = [
         ('/color_image', '/head_camera/d455/color/image_raw'),
@@ -458,7 +471,7 @@ def generate_launch_description():
     ld.add_action(emc_joy)
     ld.add_action(odom)
     ld.add_action(scan)
-    ld.add_action(whisper_node)
+    ld.add_action(nakalab_whisper_ros2_node)
     ld.add_action(person_pose)
     ld.add_action(person_pose_3d)
     ld.add_action(object_seg_pose)

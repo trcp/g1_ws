@@ -22,7 +22,6 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   action/CartesianEE.action
   action/VuiTTS.action
   action/VuiAudio.action
-  action/WhisperRecongnition.action
   DEPENDENCIES geometry_msgs action_msgs
 )
 ament_export_dependencies(rosidl_default_runtime)

@@ -26,6 +26,7 @@
   <depend>rosbridge_suite</depend>
 
   <exec_depend>voicevox_ros2</exec_depend>
+  <exec_depend>nakalab_whisper_ros2</exec_depend>
 
   <exec_depend>launch</exec_depend>
 

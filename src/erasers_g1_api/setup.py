@@ -51,7 +51,6 @@ setup(
         'console_scripts': [
             'sample_tts = samples.sample_tts:main',
             'sample_whisper_recongnition = samples.sample_whisper_recongnition:main',
-            'whisper_node = nodes.whisper_node:main',
             'emergency_stop_announcer = nodes.emergency_stop_announcer:main',
             'sample_robot_pose = samples.sample_robot_pose:main',
             'sample_robot_service_client = samples.sample_robot_service_client:main',
