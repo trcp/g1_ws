@@ -1,22 +1,23 @@
-# G1 操作コマンド一覧
+# G1 Terminal Commands Reference
+[日本語](g1_command_ja.md)
 
-　常用する Unitree G1 の操作コマンドを解説します．
+This document explains commonly used operation commands for the Unitree G1.
 
-- SSH（パスワードは `123` です．）
+- SSH (Default password is `123`):
     ```bash
     ssh unitree@192.168.123.164
     ```
-- ワンライナー起動
+- One-liner Bringup:
     ```bash
     ssh -t unitree@192.168.123.164 \
     "cd g1_ws && docker compose run --rm --name erasers_g1_bringup erasers_g1 bash -ic \
     \"ros2 launch erasers_g1_bringup bringup.launch.py\""
     ```
 
-- JTOP
+- JTOP:
     ```bash
     ssh -t unitree@192.168.123.164 jtop
     ```
 ---
 
-- [🏡 README にもどる](/README.md)
+- [🏡 Back to README](/README.md)
