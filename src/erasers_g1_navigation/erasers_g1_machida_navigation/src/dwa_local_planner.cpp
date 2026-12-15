@@ -73,8 +73,10 @@ public:
     declare_parameter("speed_bias",       6.0);   // weight for speed score
     declare_parameter("obstacle_bias",   24.0);   // weight for obstacle clearance score
     declare_parameter("ema_alpha",        0.4);   // EMA smoothing factor (0=hold, 1=no filter)
-    declare_parameter("costmap_topic",   std::string("/local_costmap"));
-    declare_parameter("viz_topic",       std::string("/dwa_trajectories"));
+    declare_parameter("costmap_topic",      std::string("/local_costmap"));
+    declare_parameter("viz_topic",          std::string("/dwa_trajectories"));
+    declare_parameter("local_plan_topic",   std::string("/local_plan"));
+    declare_parameter("goal_reached_topic", std::string("/local_planner_goal_reached"));
 
     path_topic_       = get_parameter("path_topic").as_string();
     cmd_vel_topic_    = get_parameter("cmd_vel_topic").as_string();
@@ -99,6 +101,10 @@ public:
     cmd_pub_  = create_publisher<geometry_msgs::msg::Twist>(cmd_vel_topic_, 10);
     traj_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
       get_parameter("viz_topic").as_string(), 10);
+    local_plan_pub_ = create_publisher<nav_msgs::msg::Path>(
+      get_parameter("local_plan_topic").as_string(), 10);
+    goal_reached_pub_ = create_publisher<std_msgs::msg::Bool>(
+      get_parameter("goal_reached_topic").as_string(), 10);
 
     const double freq = std::max(1.0, get_parameter("control_frequency").as_double());
     timer_ = create_wall_timer(
@@ -342,15 +348,29 @@ private:
     if (dist_goal <= goal_tol || rotating) {
       if (!rotating) prev_vx_ = prev_vy_ = prev_w_ = 0.0;
 
+      nav_msgs::msg::Path empty_plan;
+      empty_plan.header.stamp    = now();
+      empty_plan.header.frame_id = map_frame_;
+      local_plan_pub_->publish(empty_plan);
+
       double err = normalize_angle(goal_yaw - pose.theta);
       if (std::abs(err) <= yaw_tol) {
         publish_stop();
-        std::lock_guard<std::mutex> lk(mutex_);
-        if (!reached_goal_) {
-          RCLCPP_INFO(get_logger(), "Goal reached (dist=%.3f m, yaw_err=%.3f rad)",
-            dist_goal, err);
+        bool notify_reached = false;
+        {
+          std::lock_guard<std::mutex> lk(mutex_);
+          if (!reached_goal_) {
+            RCLCPP_INFO(get_logger(), "Goal reached (dist=%.3f m, yaw_err=%.3f rad)",
+              dist_goal, err);
+            notify_reached = true;
+          }
+          reached_goal_ = true; rotating_to_goal_ = false;
         }
-        reached_goal_ = true; rotating_to_goal_ = false;
+        if (notify_reached) {
+          std_msgs::msg::Bool reached_msg;
+          reached_msg.data = true;
+          goal_reached_pub_->publish(reached_msg);
+        }
         return;
       }
 
@@ -547,6 +567,52 @@ private:
       else if (best.w < 0.0 && best.w > -min_w_p) best.w = -min_w_p;
     }
 
+    // Publish 20 Hz DWA local trajectory for head camera tracking
+    {
+      nav_msgs::msg::Path local_plan;
+      local_plan.header.stamp    = now();
+      local_plan.header.frame_id = map_frame_;
+
+      const double best_spd  = holo ? std::hypot(best.vx, best.vy) : std::abs(best.vx);
+      const double lookahead = std::max(0.1, get_parameter("lookahead_distance").as_double());
+      const double dt        = std::max(0.01, sim_dt);
+      const double horizon   = (best_spd > 1e-3) ?
+        std::max(sim_t, (lookahead + 0.1) / best_spd) : sim_t;
+      const int steps = std::clamp(static_cast<int>(std::ceil(horizon / dt)), 1, 100);
+
+      local_plan.poses.reserve(static_cast<size_t>(steps + 1));
+      auto append_state = [&](const State & st) {
+        geometry_msgs::msg::PoseStamped ps;
+        ps.header = local_plan.header;
+        ps.pose.position.x    = st.x;
+        ps.pose.position.y    = st.y;
+        ps.pose.position.z    = 0.0;
+        ps.pose.orientation.z = std::sin(0.5 * st.theta);
+        ps.pose.orientation.w = std::cos(0.5 * st.theta);
+        local_plan.poses.push_back(ps);
+      };
+
+      State s = pose;
+      append_state(s);
+      if (best_spd > 1e-3) {
+        for (int i = 0; i < steps; ++i) {
+          if (holo) {
+            s.x += (best.vx * std::cos(s.theta) - best.vy * std::sin(s.theta)) * dt;
+            s.y += (best.vx * std::sin(s.theta) + best.vy * std::cos(s.theta)) * dt;
+          } else {
+            s.x += best.vx * std::cos(s.theta) * dt;
+            s.y += best.vx * std::sin(s.theta) * dt;
+          }
+          s.theta += best.w * dt;
+          append_state(s);
+        }
+      } else {
+        State target_st{target.x, target.y, std::atan2(target.y - pose.y, target.x - pose.x)};
+        append_state(target_st);
+      }
+      local_plan_pub_->publish(local_plan);
+    }
+
     geometry_msgs::msg::Twist cmd;
     cmd.linear.x  = best.vx;
     cmd.linear.y  = best.vy;
@@ -581,6 +647,8 @@ private:
   rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr          costmap_sub_;
   rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr                cmd_pub_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr     traj_pub_;
+  rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr                      local_plan_pub_;
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr                      goal_reached_pub_;
   rclcpp::TimerBase::SharedPtr                                           timer_;
   std::unique_ptr<tf2_ros::Buffer>                        tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener>             tf_listener_;

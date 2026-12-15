@@ -10,9 +10,9 @@
     enable_infra2: false
     enable_fisheye1: false
     enable_fisheye2: false
-    enable_gyro: true
-    enable_accel: true
-    enable_pose: true
+    enable_gyro: false
+    enable_accel: false
+    enable_pose: false
     enable_sync: false
     tf_publish_rate: 0.0
 
@@ -32,7 +32,7 @@
     # Post-Processing Filters
     align_depth.enable: true
     colorizer:
-      enable: false\
+      enable: false
     pointcloud__neon_:
       enable: true
       stream_filter: 2

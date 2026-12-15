@@ -6,4 +6,11 @@
       Hardware interface for Unitree G1 upper body control via topics.
     </description>
   </class>
+  <class name="erasers_g1_hw_controller/G1HeadHW"
+         type="erasers_g1_hw_controller::G1HeadHW"
+         base_class_type="hardware_interface::SystemInterface">
+    <description>
+      Hardware interface for Unitree G1 Dynamixel head servos via topics.
+    </description>
+  </class>
 </library>

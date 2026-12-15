@@ -46,6 +46,10 @@ def generate_launch_description():
             description='Weight for forward speed score'),
         DeclareLaunchArgument('ema_alpha',    default_value='0.4',
             description='EMA smoothing factor for velocity output (0=hold, 1=no filter)'),
+        DeclareLaunchArgument('local_plan_topic', default_value='/local_plan',
+            description='Topic to publish 20 Hz DWA local simulated trajectory'),
+        DeclareLaunchArgument('goal_reached_topic', default_value='/local_planner_goal_reached',
+            description='Topic to notify goal reach status'),
 
         Node(
             package='erasers_g1_machida_navigation',
@@ -81,6 +85,8 @@ def generate_launch_description():
                 'path_bias':               LaunchConfiguration('path_bias'),
                 'speed_bias':              LaunchConfiguration('speed_bias'),
                 'ema_alpha':               LaunchConfiguration('ema_alpha'),
+                'local_plan_topic':        LaunchConfiguration('local_plan_topic'),
+                'goal_reached_topic':      LaunchConfiguration('goal_reached_topic'),
             }],
         ),
     ])

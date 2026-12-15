@@ -6,9 +6,9 @@
                 <NetworkInterface name="enp2s0" priority="default" multicast="default" />
                 <!--NetworkInterface name="lo" priority="default" multicast="default" /-->
             </Interfaces>
-        <AllowMulticast>spdp</AllowMulticast>
+            <AllowMulticast>spdp</AllowMulticast>
         </General>
-        
+
         <Discovery>
             <ParticipantIndex>auto</ParticipantIndex>
             <MaxAutoParticipantIndex>99</MaxAutoParticipantIndex>

@@ -8,6 +8,24 @@ controller_manager:
     upper_body_controller:
       type: joint_trajectory_controller/JointTrajectoryController
 
+    head_controller:
+      type: joint_trajectory_controller/JointTrajectoryController
+
+joint_state_broadcaster:
+  ros__parameters:
+    joints:
+      - waist_yaw_joint
+      - left_shoulder_pitch_joint
+      - left_shoulder_roll_joint
+      - left_shoulder_yaw_joint
+      - left_elbow_joint
+      - left_wrist_roll_joint
+      - right_shoulder_pitch_joint
+      - right_shoulder_roll_joint
+      - right_shoulder_yaw_joint
+      - right_elbow_joint
+      - right_wrist_roll_joint
+
 forward_position_controller:
   ros__parameters:
     joints:
@@ -43,6 +61,23 @@ upper_body_controller:
     state_interfaces:
       - position
     action_monitor_rate: 10.0
+    allow_partial_joints_goal: true
+    constraints:
+      stopped_velocity_tolerance: 0.1
+      goal_time: 0.6
+
+head_controller:
+  ros__parameters:
+    joints:
+      - xl330_joint
+      - d455_joint
+    command_interfaces:
+      - position
+      - velocity
+    state_interfaces:
+      - position
+      - velocity
+    action_monitor_rate: 20.0
     allow_partial_joints_goal: true
     constraints:
       stopped_velocity_tolerance: 0.1

@@ -66,7 +66,7 @@ class VoicevoxTTS:
     """
 
     def __init__(self, node, debug=False, timeout_sec=120.0, speaker_id=24,
-                 synthesis_timeout_sec=30.0):
+                 synthesis_timeout_sec=120.0):
         from voicevox_ros2_msgs.srv import Speaking
 
         if isinstance(speaker_id, bool) or not isinstance(speaker_id, int):

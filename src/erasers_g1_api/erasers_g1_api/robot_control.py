@@ -22,6 +22,8 @@ import rclpy
 # ROS 2 interfaces
 from erasers_g1_interfaces.srv import RobotServiceClient, RobotPose, MoveServo, ArmAction
 from amazing_hand_interfaces.srv import HandCommand
+from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
+from builtin_interfaces.msg import Duration
 from moveit_msgs.msg import (
     PlanningScene,
     CollisionObject,
@@ -47,7 +49,7 @@ from sensor_msgs.msg import JointState
 from moveit_msgs.action import MoveGroup, ExecuteTrajectory
 from std_msgs.msg import Int32MultiArray
 from std_msgs.msg import Int16MultiArray
-from std_srvs.srv import SetBool
+from std_srvs.srv import SetBool, Trigger
 from std_msgs.msg import Int32
 
 # API
@@ -71,6 +73,8 @@ import math
 import copy
 import wave
 import time
+import yaml
+import os
 
 
 def _quaternion_to_yaw(qx: float, qy: float, qz: float, qw: float) -> float:
@@ -432,6 +436,8 @@ class G1Control:
 class HeadControl:
     """頭部カメラのパン・チルトサーボモーターおよび視線追従を制御する API クラス．
 
+    HW Controller (ros2_control head_controller) を仲介して制御します．
+
     Parameters
     ----------
     node : Node
@@ -443,20 +449,29 @@ class HeadControl:
 
     Methods
     -------
-    move_to_pose(pan: float = 0.0, tilt: float = 0.0, wait: bool = True) -> bool
+    move_to_pose(pan: float = 0.0, tilt: float = 0.0, duration_sec: float = 0.5, wait: bool = True) -> bool
         指定した角度へ頭部カメラを回転させる．
     move_to_vel(pan: float = 0.0, tilt: float = 0.0, time_sec: float = 0.1) -> bool
         指定した角速度で頭部サーボを駆動する．
-    get_current_pose() -> List[float]
+    calibrate(axis: str = 'pan') -> bool
+        指定した軸（'pan', 'tilt', 'both'）のストッパー当てゼロ点キャリブレーションを実行し，正面へ復帰する．
+    get_current_pose(timeout_sec: Optional[float] = None) -> List[Optional[float]]
         現在の頭部サーボ角度 [pan, tilt] を取得する．
     gaze(target: Union[str, PoseStamped], wait: bool = True) -> bool
         指定されたリンクまたは目標座標の方向を頭部カメラで注視する．
     """
 
+    PAN_MIN_RAD: float = -0.7
+    PAN_MAX_RAD: float = 0.7
+    TILT_MIN_RAD: float = -0.8
+    TILT_MAX_RAD: float = 1.57
+    POSITION_TOLERANCE_RAD: float = 0.08
+    MAX_VEL_RAD_S: float = 1.2
+
     def __init__(
         self,
         node: Node,
-        use_sim_time: bool=False,
+        use_sim_time: bool = False,
         timeout_sec: float = 5.0,
         tf_buffer: Optional[Buffer] = None,
     ) -> None:
@@ -470,11 +485,6 @@ class HeadControl:
             通信待機のデフォルトタイムアウト秒数．
         tf_buffer : Buffer, optional
             TF2 バッファインスタンス．
-
-        Raises
-        ------
-        RuntimeError
-            指定時間内に /move_servo サービスが検出されなかった場合．
         """
         self.__node = node
         self.__logger = node.get_logger()
@@ -482,37 +492,86 @@ class HeadControl:
 
         self.__cb_group = MutuallyExclusiveCallbackGroup()
 
-        self.__servo_cli = self.__node.create_client(
-            MoveServo,
-            "/move_servo",
+        # HW Controller (head_controller) への JointTrajectory パブリッシャ
+        self.__head_traj_pub = self.__node.create_publisher(
+            JointTrajectory,
+            "/head_controller/joint_trajectory",
+            10,
             callback_group=self.__cb_group,
+        )
+
+        self.__calib_both_cli = self.__node.create_client(
+            Trigger, "/calibrate_head", callback_group=self.__cb_group
+        )
+        self.__calib_pan_cli = self.__node.create_client(
+            Trigger, "/calibrate_head_pan", callback_group=self.__cb_group
+        )
+        self.__calib_tilt_cli = self.__node.create_client(
+            Trigger, "/calibrate_head_tilt", callback_group=self.__cb_group
         )
 
         self.__tf_buffer = tf_buffer or Buffer()
         self.__tf_listener = TransformListener(self.__tf_buffer, self.__node)
 
-        while not self.__servo_cli.wait_for_service(timeout_sec=self.__timeout_sec):
-            self.__logger.error("Required service /move_servo is not available.")
-            raise RuntimeError("Failed to connect to /move_servo service for HeadControl.")
+    def calibrate(self, axis: str = "pan") -> bool:
+        """指定した軸のストッパー当てゼロ点キャリブレーションを実行し，正面へ復帰する．
 
+        Parameters
+        ----------
+        axis : {'pan', 'tilt', 'both'}, default 'pan'
+            キャリブレーション対象の軸．
 
-    def __send_servo_req(self, req: MoveServo.Request) -> bool:
-        """MoveServo リクエストを同期送信する内部メソッド．"""
-        future = self.__servo_cli.call_async(req)
-        rclpy.spin_until_future_complete(self.__node, future, timeout_sec=self.__timeout_sec)
-
-        if future.done():
-            res = future.result()
-            if res is not None and res.success:
-                return True
-            self.__logger.warn("MoveServo request was rejected by service server.")
+        Returns
+        -------
+        bool
+            キャリブレーションが成功した場合は True，それ以外は False．
+        """
+        axis_norm = str(axis).strip().lower()
+        if axis_norm == "pan":
+            cli = self.__calib_pan_cli
+            srv_name = "/calibrate_head_pan"
+        elif axis_norm == "tilt":
+            cli = self.__calib_tilt_cli
+            srv_name = "/calibrate_head_tilt"
+        elif axis_norm in ("both", "all"):
+            cli = self.__calib_both_cli
+            srv_name = "/calibrate_head"
+        else:
+            self.__logger.error(
+                f"Invalid axis '{axis}' for HeadControl.calibrate(). Use 'pan', 'tilt', or 'both'."
+            )
             return False
 
-        self.__logger.error("Timeout waiting for MoveServo service response.")
+        if not cli.wait_for_service(timeout_sec=2.0):
+            self.__logger.error(f"Calibration service {srv_name} is not available.")
+            return False
+
+        req = Trigger.Request()
+        future = cli.call_async(req)
+        rclpy.spin_until_future_complete(
+            self.__node, future, timeout_sec=max(12.0, self.__timeout_sec)
+        )
+        if not future.done():
+            self.__logger.error(f"Timeout waiting for {srv_name} response.")
+            return False
+
+        res = future.result()
+        if res is not None and res.success:
+            self.move_to_pose(0.0, 0.0, duration_sec=0.3, wait=False)
+            return True
+
+        self.__logger.warn(
+            f"Head calibration ({srv_name}) failed: {res.message if res else 'None'}"
+        )
         return False
 
-
-    def move_to_pose(self, pan: float = 0.0, tilt: float = 0.0, wait: bool = True) -> bool:
+    def move_to_pose(
+        self,
+        pan: float = 0.0,
+        tilt: float = 0.0,
+        duration_sec: float = 0.5,
+        wait: bool = True,
+    ) -> bool:
         """指定した角度へ頭部カメラを回転させる．
 
         Parameters
@@ -521,6 +580,8 @@ class HeadControl:
             パン角度（左右，ラジアン）．
         tilt : float, default 0.0
             チルト角度（上下，ラジアン）．
+        duration_sec : float, default 0.5
+            目標角度への移動所要時間（秒）．
         wait : bool, default True
             動作完了を待機するかどうか．
 
@@ -529,30 +590,59 @@ class HeadControl:
         bool
             移動要求が正常に完了した場合は True，それ以外は False．
         """
-        req = MoveServo.Request()
-        req.pan = float(pan)
-        req.tilt = -float(tilt)
+        clamped_pan = max(self.PAN_MIN_RAD, min(self.PAN_MAX_RAD, float(pan)))
+        if clamped_pan != float(pan):
+            self.__logger.warn(
+                f"HeadControl: Pan command clamped from {pan:.4f} to {clamped_pan:.4f} rad"
+            )
 
-        ok = self.__send_servo_req(req)
-        if not ok:
-            return False
+        clamped_tilt = max(self.TILT_MIN_RAD, min(self.TILT_MAX_RAD, float(tilt)))
+        if clamped_tilt != float(tilt):
+            self.__logger.warn(
+                f"HeadControl: Tilt command clamped from {tilt:.4f} to {clamped_tilt:.4f} rad"
+            )
+
+        traj = JointTrajectory()
+        # JointTrajectoryController に即時実行させるため stamp を 0 に設定する
+        traj.header.stamp = rclpy.time.Time(seconds=0, nanoseconds=0).to_msg()
+        traj.joint_names = ["xl330_joint", "d455_joint"]
+
+        pt = JointTrajectoryPoint()
+        # URDF 上の d455_joint は下向きが正のため -clamped_tilt とする
+        pt.positions = [float(clamped_pan), -float(clamped_tilt)]
+        pt.velocities = [0.0, 0.0]
+        sec = int(duration_sec)
+        nanosec = int((duration_sec - sec) * 1e9)
+        pt.time_from_start = Duration(sec=sec, nanosec=nanosec)
+        traj.points.append(pt)
+
+        self.__head_traj_pub.publish(traj)
 
         if not wait:
             return True
 
         start_time = time.monotonic()
+        last_pub_time = start_time
+        resend_interval = max(0.6, float(duration_sec) + 0.2)
         while rclpy.ok():
-            if time.monotonic() - start_time > self.__timeout_sec:
+            now = time.monotonic()
+            if now - start_time > self.__timeout_sec:
                 self.__logger.warn("Timeout waiting for head servo to reach target pose.")
                 return False
 
-            cur = self.get_current_pose()
-            if abs(cur[0] - pan) < 0.08 and abs(cur[1] - tilt) < 0.08:
-                return True
-            rclpy.spin_once(self.__node, timeout_sec=0.05)
+            cur = self.get_current_pose(timeout_sec=0.25)
+            if cur[0] is not None and cur[1] is not None:
+                if (
+                    abs(cur[0] - clamped_pan) < self.POSITION_TOLERANCE_RAD
+                    and abs(cur[1] - clamped_tilt) < self.POSITION_TOLERANCE_RAD
+                ):
+                    return True
+
+            if now - last_pub_time >= resend_interval:
+                self.__head_traj_pub.publish(traj)
+                last_pub_time = now
 
         return False
-
 
     def move_to_vel(self, pan: float = 0.0, tilt: float = 0.0, time_sec: float = 0.1) -> bool:
         """指定した角速度で頭部サーボを駆動する．
@@ -572,35 +662,71 @@ class HeadControl:
             移動指令が正常に発行された場合は True，それ以外は False．
         """
         cur = self.get_current_pose()
-        target_pan = cur[0] + float(pan) * float(time_sec)
-        target_tilt = cur[1] + float(tilt) * float(time_sec)
-        return self.move_to_pose(pan=target_pan, tilt=target_tilt, wait=False)
+        if cur[0] is None or cur[1] is None:
+            self.__logger.error("Failed to get current head pose for move_to_vel.")
+            return False
 
+        dt = max(0.02, float(time_sec))
+        pan_vel = max(-self.MAX_VEL_RAD_S, min(self.MAX_VEL_RAD_S, float(pan)))
+        tilt_vel = max(-self.MAX_VEL_RAD_S, min(self.MAX_VEL_RAD_S, float(tilt)))
 
-    def get_current_pose(self) -> List[float]:
+        if (cur[0] >= self.PAN_MAX_RAD and pan_vel > 0.0) or (
+            cur[0] <= self.PAN_MIN_RAD and pan_vel < 0.0
+        ):
+            pan_vel = 0.0
+        if (cur[1] >= self.TILT_MAX_RAD and tilt_vel > 0.0) or (
+            cur[1] <= self.TILT_MIN_RAD and tilt_vel < 0.0
+        ):
+            tilt_vel = 0.0
+
+        target_pan = max(
+            self.PAN_MIN_RAD, min(self.PAN_MAX_RAD, cur[0] + pan_vel * dt)
+        )
+        target_tilt = max(
+            self.TILT_MIN_RAD, min(self.TILT_MAX_RAD, cur[1] + tilt_vel * dt)
+        )
+
+        traj = JointTrajectory()
+        traj.header.stamp = rclpy.time.Time(seconds=0, nanoseconds=0).to_msg()
+        traj.joint_names = ["xl330_joint", "d455_joint"]
+
+        pt = JointTrajectoryPoint()
+        pt.positions = [float(target_pan), -float(target_tilt)]
+        pt.velocities = [float(pan_vel), -float(tilt_vel)]
+        sec = int(dt)
+        nanosec = int((dt - sec) * 1e9)
+        pt.time_from_start = Duration(sec=sec, nanosec=nanosec)
+        traj.points.append(pt)
+
+        self.__head_traj_pub.publish(traj)
+        return True
+
+    def get_current_pose(self, timeout_sec: Optional[float] = None) -> List[Optional[float]]:
         """現在の頭部サーボ角度 [pan, tilt] を取得する．
+
+        Parameters
+        ----------
+        timeout_sec : float, optional
+            取得待機タイムアウト秒数．未指定時はインスタンス設定値．
 
         Returns
         -------
-        List[float]
+        List[Optional[float]]
             現在の [pan, tilt] 角度（ラジアン）．取得失敗時は [None, None]．
         """
+        timeout = timeout_sec if timeout_sec is not None else self.__timeout_sec
         angles: Optional[List[float]] = None
 
         def __cb_joint(msg: JointState) -> None:
             nonlocal angles
-            pan_val = 0.0
-            tilt_val = 0.0
-            found_pan = False
-            found_tilt = False
+            pan_val: Optional[float] = None
+            tilt_val: Optional[float] = None
             for name, pos in zip(msg.name, msg.position):
                 if name == "xl330_joint":
                     pan_val = pos
-                    found_pan = True
                 elif name == "d455_joint":
                     tilt_val = -pos
-                    found_tilt = True
-            if found_pan or found_tilt:
+            if pan_val is not None and tilt_val is not None:
                 angles = [pan_val, tilt_val]
 
         joint_state_qos = QoSProfile(
@@ -618,8 +744,9 @@ class HeadControl:
         ):
             start_time = time.monotonic()
             while rclpy.ok() and angles is None:
-                if time.monotonic() - start_time > self.__timeout_sec:
-                    self.__logger.warn("Timeout waiting for /joint_states for head pose.")
+                if time.monotonic() - start_time > timeout:
+                    if timeout_sec is None:
+                        self.__logger.warn("Timeout waiting for /joint_states for head pose.")
                     break
                 rclpy.spin_once(self.__node, timeout_sec=0.05)
 
@@ -2341,6 +2468,12 @@ class NavControl:
         ロボットの現在位置姿勢を取得する．
     cancel_navigation_action() -> bool
         実行中のナビゲーション動作を明示的にキャンセルする．
+    load_location_lists(yaml_path: str) -> Dict[str, Dict[str, Any]]
+        YAML ファイルから名前付きロケーション定義を読み込み，内部辞書に保持する．
+    get_location_lists() -> List[str]
+        現在保持しているロケーション名の一覧を取得する．
+    move_location(location_name: str, wait: bool = True) -> bool
+        ロード済みの名前付きロケーションへ自律移動する．
     """
 
     def __init__(
@@ -2389,6 +2522,7 @@ class NavControl:
         self.__tf_listener = TransformListener(self.__tf_buffer, self.__node)
 
         self.__current_goal_handle: Optional[ClientGoalHandle] = None
+        self.__locations: Dict[str, Dict[str, Any]] = {}
 
         while not self.__nav_cli.wait_for_server(timeout_sec=5.0):
             self.__logger.error("Required action server /navigate_to_pose is not available.")
@@ -2655,6 +2789,140 @@ class NavControl:
 
         self.__logger.error("Failed to determine current robot pose.")
         return [0.0, 0.0, 0.0] if use_xyy else PoseStamped()
+
+
+    def load_location_lists(self, yaml_path: str) -> Dict[str, Dict[str, Any]]:
+        """YAML ファイルから名前付きロケーション定義を読み込み，内部辞書に保持する．
+
+        Parameters
+        ----------
+        yaml_path : str
+            ロケーション定義 YAML ファイルのパス．
+
+        Returns
+        -------
+        Dict[str, Dict[str, Any]]
+            読み込まれたロケーション情報の辞書．失敗時は空辞書．
+        """
+        abs_path = os.path.abspath(os.path.expanduser(yaml_path))
+        if not os.path.exists(abs_path):
+            self.__logger.error(f"Location YAML file not found: {abs_path}")
+            return {}
+
+        try:
+            with open(abs_path, "r", encoding="utf-8") as f:
+                data = yaml.safe_load(f)
+        except Exception as exc:
+            self.__logger.error(
+                f"Failed to parse location YAML file '{abs_path}': {exc}"
+            )
+            return {}
+
+        if not isinstance(data, dict):
+            self.__logger.error(
+                f"Invalid format in location YAML file '{abs_path}': expected a dictionary at root."
+            )
+            return {}
+
+        parsed_locations: Dict[str, Dict[str, Any]] = {}
+        for loc_name, loc_info in data.items():
+            if not isinstance(loc_info, dict):
+                self.__logger.error(
+                    f"Invalid entry for location '{loc_name}': expected dictionary, got {type(loc_info).__name__}."
+                )
+                return {}
+
+            ref_frame = loc_info.get("ref_frame") or loc_info.get("ref_map") or "map"
+            if not isinstance(ref_frame, str):
+                self.__logger.error(
+                    f"Invalid ref_frame for location '{loc_name}': expected string, got {type(ref_frame).__name__}."
+                )
+                return {}
+
+            position = loc_info.get("position")
+            if not isinstance(position, (list, tuple)) or len(position) != 3:
+                self.__logger.error(
+                    f"Invalid position for location '{loc_name}': expected 3-element list/tuple [x, y, yaw], got {position}."
+                )
+                return {}
+
+            try:
+                x = float(position[0])
+                y = float(position[1])
+                yaw = float(position[2])
+            except (ValueError, TypeError) as exc:
+                self.__logger.error(
+                    f"Non-numeric coordinates in position for location '{loc_name}': {position} ({exc})."
+                )
+                return {}
+
+            parsed_locations[str(loc_name)] = {
+                "ref_frame": ref_frame,
+                "position": [x, y, yaw],
+            }
+
+        self.__locations = parsed_locations
+        location_names = list(self.__locations.keys())
+        self.__logger.info(f"Loaded location YAML file: {abs_path}")
+        self.__logger.info(f"Available locations: {location_names}")
+        return self.__locations
+
+
+    def get_location_lists(self) -> List[str]:
+        """現在メモリ上に読み込まれているロケーション名の一覧を取得する．
+
+        Returns
+        -------
+        List[str]
+            利用可能なロケーション名のリスト．未ロード時は空リスト．
+        """
+        if not self.__locations:
+            self.__logger.warn(
+                "No locations loaded or location list is empty. Call load_location_lists() first."
+            )
+            return []
+        return list(self.__locations.keys())
+
+
+    def move_location(self, location_name: str, wait: bool = True) -> bool:
+        """ロード済みのロケーション定義に基づき，指定された名前の目標地点へ自律移動する．
+
+        Parameters
+        ----------
+        location_name : str
+            移動先のロケーション名．
+        wait : bool, default True
+            目標到達まで待機するかどうか．
+
+        Returns
+        -------
+        bool
+            移動が成功した場合は True，失敗またはロケーション未定義時は False．
+        """
+        if not self.__locations:
+            self.__logger.warn(
+                "No locations loaded. Call load_location_lists() before move_location()."
+            )
+            return False
+
+        if location_name not in self.__locations:
+            self.__logger.warn(
+                f"Location '{location_name}' not found in loaded locations. "
+                f"Available: {list(self.__locations.keys())}"
+            )
+            return False
+
+        loc_data = self.__locations[location_name]
+        ref_frame = loc_data["ref_frame"]
+        pos = loc_data["position"]
+
+        return self.move_abs(
+            x=pos[0],
+            y=pos[1],
+            yaw=pos[2],
+            ref_frame=ref_frame,
+            wait=wait,
+        )
 
 
 class G1Mic:

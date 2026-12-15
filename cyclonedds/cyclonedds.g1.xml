@@ -5,11 +5,16 @@
             <Interfaces>
                 <NetworkInterface name="enP8p1s0" priority="default" multicast="default" />
             </Interfaces>
-        <AllowMulticast>spdp</AllowMulticast>
+            <AllowMulticast>spdp</AllowMulticast>
         </General>
-        
+
+        <Discovery>
+            <ParticipantIndex>auto</ParticipantIndex>
+            <MaxAutoParticipantIndex>99</MaxAutoParticipantIndex>
+        </Discovery>
+
         <Internal>
-        	<MinimumSocketReceiveBufferSize>10MB</MinimumSocketReceiveBufferSize>
+            <SocketReceiveBufferSize min="10MB"/>
         </Internal>
     </Domain>
 </CycloneDDS>

@@ -150,7 +150,8 @@ private:
 
       t_bl.transform.translation.x = 0.0;
       t_bl.transform.translation.y = 0.0;
-      t_bl.transform.translation.z = msg->position[2];
+      t_bl.transform.translation.z =
+        (msg->body_height > 0.0f) ? msg->body_height : msg->position[2];
 
       tf2::Quaternion q_rp;
       q_rp.setRPY(roll, pitch, 0.0);
