@@ -14,6 +14,16 @@ head_servo_node:
 
     # 通常駆動時の電流上限 [mA] (Operating Mode 5: Current-based Position Control)
     normal_current_limit_mA: 600
+    pan_current_limit_mA: 950
+    tilt_current_limit_mA: 700
+
+    # Position PID ゲイン (XL330 デフォルト: P=400, I=0, D=0)
+    pan_p_gain: 800
+    pan_i_gain: 120
+    pan_d_gain: 400
+    tilt_p_gain: 600
+    tilt_i_gain: 50
+    tilt_d_gain: 300
 
     # 自動キャリブレーション設定 (Mode 5 電流制限コリジョン検知)
     auto_calibrate: true

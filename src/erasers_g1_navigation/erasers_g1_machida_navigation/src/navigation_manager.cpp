@@ -14,16 +14,21 @@
 #include "erasers_g1_interfaces/srv/move_servo.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "geometry_msgs/msg/quaternion.hpp"
+#include "geometry_msgs/msg/twist.hpp"
 #include "nav_msgs/msg/occupancy_grid.hpp"
 #include "nav_msgs/msg/path.hpp"
 #include "nav_msgs/srv/get_plan.hpp"
 #include "nav2_msgs/action/navigate_to_pose.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
+#include "sensor_msgs/msg/joint_state.hpp"
 #include "std_msgs/msg/bool.hpp"
+#include "std_srvs/srv/trigger.hpp"
 #include "tf2/exceptions.h"
 #include "tf2_ros/buffer.h"
 #include "tf2_ros/transform_listener.h"
+#include "trajectory_msgs/msg/joint_trajectory.hpp"
+#include "trajectory_msgs/msg/joint_trajectory_point.hpp"
 #include "visualization_msgs/msg/marker.hpp"
 
 namespace erasers_g1_machida_navigation
@@ -45,6 +50,13 @@ static double yaw_from_quat(const geometry_msgs::msg::Quaternion & q)
 static double distance(const Point2D & a, const Point2D & b)
 {
   return std::hypot(a.x - b.x, a.y - b.y);
+}
+
+static double normalize_angle(double a)
+{
+  while (a >  M_PI) a -= 2.0 * M_PI;
+  while (a < -M_PI) a += 2.0 * M_PI;
+  return a;
 }
 
 using MoveServo = erasers_g1_interfaces::srv::MoveServo;
@@ -81,8 +93,27 @@ public:
     declare_parameter("move_servo_service",      std::string("/move_servo"));
     declare_parameter("move_servo_timeout_sec",  2.0);
     declare_parameter("navigation_start_tilt",   0.7);
+    declare_parameter("navigation_finish_pan",   0.0);
     declare_parameter("navigation_finish_tilt",  0.0);
     declare_parameter("use_head_camera",         true);
+    declare_parameter("local_plan_topic",        std::string("/local_plan"));
+    declare_parameter("goal_reached_topic",      std::string("/local_planner_goal_reached"));
+    declare_parameter("cmd_vel_topic",           std::string("/cmd_vel"));
+    declare_parameter("head_trajectory_topic",   std::string("/head_controller/joint_trajectory"));
+    declare_parameter("head_pan_joint_name",     std::string("xl330_joint"));
+    declare_parameter("head_tilt_joint_name",    std::string("d455_joint"));
+    declare_parameter("head_pan_ref_frame",      std::string("head_servo_link"));
+    declare_parameter("head_lookahead_distance", 0.8);
+    declare_parameter("head_max_pan",            0.7);
+    declare_parameter("head_pan_kp",             3.5);
+    declare_parameter("head_max_pan_vel",        2.0);
+    declare_parameter("head_pan_deadband",       0.03);
+    declare_parameter("head_trajectory_duration_sec", 0.08);
+    declare_parameter("head_angular_lead_sec",   0.6);
+    declare_parameter("head_goal_align_return_rad", 0.20);
+    declare_parameter("recalibrate_pan_on_finish",    true);
+    declare_parameter("calibrate_pan_service",        std::string("/calibrate_head_pan"));
+    declare_parameter("calibrate_pan_timeout_sec",    10.0);
 
     map_frame_        = get_parameter("map_frame").as_string();
     robot_base_frame_ = get_parameter("robot_base_frame").as_string();
@@ -98,6 +129,22 @@ public:
       get_parameter("local_costmap_topic").as_string(), 1,
       std::bind(&NavigationManager::costmap_callback, this, std::placeholders::_1));
 
+    local_plan_sub_ = create_subscription<nav_msgs::msg::Path>(
+      get_parameter("local_plan_topic").as_string(), 10,
+      std::bind(&NavigationManager::dwa_local_plan_callback, this, std::placeholders::_1));
+
+    goal_reached_sub_ = create_subscription<std_msgs::msg::Bool>(
+      get_parameter("goal_reached_topic").as_string(), 10,
+      std::bind(&NavigationManager::goal_reached_callback, this, std::placeholders::_1));
+
+    cmd_vel_sub_ = create_subscription<geometry_msgs::msg::Twist>(
+      get_parameter("cmd_vel_topic").as_string(), 10,
+      std::bind(&NavigationManager::cmd_vel_callback, this, std::placeholders::_1));
+
+    joint_state_sub_ = create_subscription<sensor_msgs::msg::JointState>(
+      "/joint_states", rclcpp::SensorDataQoS(),
+      std::bind(&NavigationManager::joint_state_callback, this, std::placeholders::_1));
+
     auto latched_qos = rclcpp::QoS(1).transient_local().reliable();
     map_sub_ = create_subscription<nav_msgs::msg::OccupancyGrid>(
       "/map2d", latched_qos,
@@ -111,10 +158,17 @@ public:
       get_parameter("augmented_costmap_topic").as_string(), latched_qos);
     blocked_marker_pub_ = create_publisher<visualization_msgs::msg::Marker>(
       "/path_blocked_marker", rclcpp::QoS(1).reliable());
+    head_trajectory_pub_ = create_publisher<trajectory_msgs::msg::JointTrajectory>(
+      get_parameter("head_trajectory_topic").as_string(), rclcpp::QoS(10).reliable());
 
     plan_client_ = create_client<nav_msgs::srv::GetPlan>("/compute_global_plan");
     move_servo_client_ = create_client<MoveServo>(
       get_parameter("move_servo_service").as_string());
+    calib_cb_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    calibrate_pan_client_ = create_client<std_srvs::srv::Trigger>(
+      get_parameter("calibrate_pan_service").as_string(),
+      rmw_qos_profile_services_default,
+      calib_cb_group_);
 
     const double local_freq = std::max(0.1, get_parameter("local_plan_frequency").as_double());
     local_plan_timer_ = create_wall_timer(
@@ -340,6 +394,7 @@ private:
       goal_yaw_         = yaw_from_quat(goal.pose.orientation);
       has_path_         = false;
       position_reached_ = false;
+      has_dwa_plan_     = false;
     }
 
     replan_initialized_ = false;
@@ -350,16 +405,364 @@ private:
       RCLCPP_INFO(get_logger(), "Previous navigation action aborted by a new goal");
     }
 
-    if (previous_nav_id != 0) {
-      send_finish_servo("navigation superseded");
-    }
-
+    (void)previous_nav_id;
     request_start_servo_then_plan(nav_id, goal);
   }
 
   bool is_active_navigation(uint64_t nav_id) const
   {
     return nav_id != 0 && active_navigation_id_.load() == nav_id;
+  }
+
+  void joint_state_callback(const sensor_msgs::msg::JointState::SharedPtr msg)
+  {
+    if (!msg) return;
+    const std::string pan_joint = get_parameter("head_pan_joint_name").as_string();
+    const std::string tilt_joint = get_parameter("head_tilt_joint_name").as_string();
+    const size_t count = std::min(msg->name.size(), msg->position.size());
+    std::lock_guard<std::mutex> lock(servo_mutex_);
+    for (size_t i = 0; i < count; ++i) {
+      if (!std::isfinite(msg->position[i])) continue;
+      if (msg->name[i] == pan_joint) {
+        current_head_pan_ = msg->position[i];
+        has_head_joint_state_ = true;
+      } else if (msg->name[i] == tilt_joint) {
+        current_head_tilt_ = msg->position[i];
+      }
+    }
+  }
+
+  void publish_head_trajectory(
+    double pan,
+    double tilt,
+    double duration_sec,
+    bool force = false,
+    double pan_vel = 0.0,
+    double tilt_vel = 0.0)
+  {
+    if (!get_parameter("use_head_camera").as_bool()) return;
+
+    {
+      std::lock_guard<std::mutex> lock(servo_mutex_);
+      if (!force && has_last_head_cmd_ &&
+          std::abs(pan - last_cmd_pan_) < 0.005 &&
+          std::abs(tilt - last_cmd_tilt_) < 0.005 &&
+          std::abs(pan_vel - last_cmd_pan_vel_) < 0.01 &&
+          std::abs(pan_vel) < 1e-3)
+      {
+        return;
+      }
+      last_cmd_pan_ = pan;
+      last_cmd_tilt_ = tilt;
+      last_cmd_pan_vel_ = pan_vel;
+      has_last_head_cmd_ = true;
+    }
+
+    trajectory_msgs::msg::JointTrajectory traj;
+    traj.header.stamp = rclcpp::Time(0, 0, get_clock()->get_clock_type());
+    traj.joint_names = {
+      get_parameter("head_pan_joint_name").as_string(),
+      get_parameter("head_tilt_joint_name").as_string()
+    };
+
+    trajectory_msgs::msg::JointTrajectoryPoint pt;
+    pt.positions = {pan, tilt};
+    pt.velocities = {pan_vel, tilt_vel};
+    pt.time_from_start = rclcpp::Duration::from_seconds(std::max(0.02, duration_sec));
+    traj.points.push_back(pt);
+
+    head_trajectory_pub_->publish(traj);
+  }
+
+  void publish_head_pan_velocity_step(double target_pan)
+  {
+    if (!get_parameter("use_head_camera").as_bool()) return;
+
+    const double max_pan = std::max(0.0, get_parameter("head_max_pan").as_double());
+    const double kp = std::max(0.1, get_parameter("head_pan_kp").as_double());
+    const double max_vel = std::max(0.05, get_parameter("head_max_pan_vel").as_double());
+    const double deadband = std::max(0.0, get_parameter("head_pan_deadband").as_double());
+    const double dt = std::max(0.05, get_parameter("head_trajectory_duration_sec").as_double());
+    const double tilt = get_parameter("navigation_start_tilt").as_double();
+
+    const double clamped_target = std::clamp(target_pan, -max_pan, max_pan);
+
+    double cur_pan = 0.0;
+    {
+      std::lock_guard<std::mutex> lock(servo_mutex_);
+      cur_pan = has_head_joint_state_ ? current_head_pan_ : last_cmd_pan_;
+    }
+
+    const double err = clamped_target - cur_pan;
+    double pan_vel = 0.0;
+    if (std::abs(err) > deadband) {
+      pan_vel = std::clamp(kp * err, -max_vel, max_vel);
+    }
+
+    // ソフトリミット境界での外向き速度クランプ
+    if ((cur_pan >= max_pan && pan_vel > 0.0) || (cur_pan <= -max_pan && pan_vel < 0.0)) {
+      pan_vel = 0.0;
+    }
+
+    double cmd_pan = std::clamp(cur_pan + pan_vel * dt, -max_pan, max_pan);
+    if (pan_vel > 0.0) {
+      cmd_pan = std::min(cmd_pan, clamped_target);
+    } else if (pan_vel < 0.0) {
+      cmd_pan = std::max(cmd_pan, clamped_target);
+    } else {
+      cmd_pan = clamped_target;
+    }
+
+    publish_head_trajectory(cmd_pan, tilt, dt, false, pan_vel, 0.0);
+  }
+
+  bool compute_path_lookahead_yaw(
+    const std::vector<Point2D> & pts,
+    const Point2D & robot,
+    double ref_x,
+    double ref_y,
+    double ref_yaw,
+    double lookahead_dist,
+    double & rel_yaw_out) const
+  {
+    if (pts.empty()) return false;
+    const size_t nearest_idx = find_nearest_index(pts, robot);
+    Point2D lookahead_pt = pts[nearest_idx];
+    double look_acc = distance(robot, pts[nearest_idx]);
+    if (look_acc < lookahead_dist) {
+      for (size_t i = nearest_idx + 1; i < pts.size(); ++i) {
+        look_acc += distance(pts[i - 1], pts[i]);
+        lookahead_pt = pts[i];
+        if (look_acc >= lookahead_dist) {
+          break;
+        }
+      }
+    }
+    if (std::hypot(lookahead_pt.x - ref_x, lookahead_pt.y - ref_y) <= 0.05) {
+      return false;
+    }
+    const double path_yaw = std::atan2(
+      lookahead_pt.y - ref_y, lookahead_pt.x - ref_x);
+    rel_yaw_out = normalize_angle(path_yaw - ref_yaw);
+    return true;
+  }
+
+  void update_head_pan_along_path(
+    const std::vector<Point2D> & pts,
+    const Point2D & robot,
+    double robot_yaw)
+  {
+    if (!get_parameter("use_head_camera").as_bool()) return;
+
+    double ref_x = robot.x;
+    double ref_y = robot.y;
+    double ref_yaw = robot_yaw;
+    const std::string pan_ref_frame = get_parameter("head_pan_ref_frame").as_string();
+    if (!pan_ref_frame.empty() && pan_ref_frame != robot_base_frame_) {
+      try {
+        const auto tf = tf_buffer_->lookupTransform(
+          map_frame_, pan_ref_frame, tf2::TimePointZero);
+        ref_x   = tf.transform.translation.x;
+        ref_y   = tf.transform.translation.y;
+        ref_yaw = yaw_from_quat(tf.transform.rotation);
+      } catch (const tf2::TransformException &) {
+        // Fallback to robot_base_frame pose
+      }
+    }
+
+    std::vector<Point2D> global_path;
+    bool position_reached = false;
+    double goal_yaw = 0.0;
+    {
+      std::lock_guard<std::mutex> lock(path_mutex_);
+      global_path      = path_;
+      position_reached = position_reached_;
+      goal_yaw         = goal_yaw_;
+    }
+
+    double cmd_vx = 0.0, cmd_vy = 0.0, cmd_wz = 0.0;
+    bool has_recent_cmd_vel = false;
+    {
+      std::lock_guard<std::mutex> lock(servo_mutex_);
+      if (has_cmd_vel_) {
+        has_recent_cmd_vel = (get_clock()->now() - last_cmd_vel_time_).seconds() < 0.30;
+        cmd_vx = latest_cmd_vx_;
+        cmd_vy = latest_cmd_vy_;
+        cmd_wz = latest_cmd_wz_;
+      }
+    }
+
+    const double max_pan = std::max(0.0, get_parameter("head_max_pan").as_double());
+    const double lead_sec = std::max(0.0, get_parameter("head_angular_lead_sec").as_double());
+    const double align_return_rad = std::max(
+      0.05, get_parameter("head_goal_align_return_rad").as_double());
+    const double head_lookahead = std::max(
+      0.2, get_parameter("head_lookahead_distance").as_double());
+
+    // 1. ゴール位置到達後のその場旋回 (Yaw Alignment) フェーズ:
+    //    旋回方向の空間を先行確認し，目標角度に収束する直前で正面 (0.0) に戻す
+    if (position_reached) {
+      double yaw_err = normalize_angle(goal_yaw - ref_yaw);
+      if (std::abs(yaw_err) <= align_return_rad) {
+        publish_head_pan_velocity_step(0.0);
+        return;
+      }
+      if (has_recent_cmd_vel && std::abs(cmd_wz) > 0.12 && std::abs(yaw_err) > 1.2) {
+        yaw_err = (cmd_wz >= 0.0) ? std::abs(yaw_err) : -std::abs(yaw_err);
+      }
+      double lead_yaw = yaw_err;
+      if (has_recent_cmd_vel && std::abs(cmd_wz) > 0.05) {
+        const double rot_lead = cmd_wz * lead_sec;
+        if (std::abs(rot_lead) > std::abs(lead_yaw)) {
+          lead_yaw = rot_lead;
+        }
+      }
+      publish_head_pan_velocity_step(std::clamp(lead_yaw, -max_pan, max_pan));
+      return;
+    }
+
+    // 2. 経路追従・コーナー進入・その場旋回フェーズ:
+    //    グローバル経路の先読み角 (0.8 m) と DWA ローカル軌道の先読み角の双方を評価
+    double global_rel_yaw = 0.0;
+    const bool has_global_yaw = compute_path_lookahead_yaw(
+      global_path, robot, ref_x, ref_y, ref_yaw, head_lookahead, global_rel_yaw);
+
+    double local_rel_yaw = 0.0;
+    const bool has_local_yaw = (&pts != &global_path) && compute_path_lookahead_yaw(
+      pts, robot, ref_x, ref_y, ref_yaw, head_lookahead, local_rel_yaw);
+
+    double base_yaw = 0.0;
+    if (has_global_yaw && has_local_yaw) {
+      // コーナー進入時はグローバル経路の先読み角が大きくなり，
+      // 障害物回避スワーブ時はローカル軌道の先読み角が大きくなるため，絶対値の大きい方を採用
+      base_yaw = (std::abs(local_rel_yaw) > std::abs(global_rel_yaw)) ?
+        local_rel_yaw : global_rel_yaw;
+    } else if (has_global_yaw) {
+      base_yaw = global_rel_yaw;
+    } else if (has_local_yaw) {
+      base_yaw = local_rel_yaw;
+    } else {
+      base_yaw = normalize_angle(goal_yaw - ref_yaw);
+    }
+
+    // 3. /cmd_vel に基づく旋回先行リード角およびホロノミック移動ベクトルの統合
+    double target_yaw = base_yaw;
+    if (has_recent_cmd_vel) {
+      const double lin_spd = std::hypot(cmd_vx, cmd_vy);
+      const double rot_lead = cmd_wz * lead_sec;
+
+      // 後方・大角度への旋回中 (|base_yaw| > 1.2 rad かつ |cmd_wz| > 0.12 rad/s) は
+      // 実際のスピン方向 (時計回り: 負, 反時計回り: 正) に符号を完全一致させる
+      if (std::abs(cmd_wz) > 0.12 && std::abs(base_yaw) > 1.2) {
+        target_yaw = (cmd_wz >= 0.0) ? std::abs(base_yaw) : -std::abs(base_yaw);
+      }
+
+      // 旋回中 (|cmd_wz| > 0.10 rad/s) は旋回方向へ先行リード角を加算
+      if (std::abs(cmd_wz) > 0.10) {
+        if ((cmd_wz > 0.0 && target_yaw >= -0.15) || (cmd_wz < 0.0 && target_yaw <= 0.15)) {
+          target_yaw += rot_lead;
+        } else if (lin_spd < 0.10) {
+          // その場旋回時は必ず旋回方向へ先行させる
+          target_yaw = rot_lead + 0.5 * target_yaw;
+        }
+      }
+
+      // ホロノミック移動 (横移動・斜め移動) 時は機体の実移動ベクトル方向もカバー
+      if (lin_spd > 0.08) {
+        const double vel_dir_yaw = normalize_angle(std::atan2(cmd_vy, cmd_vx) + rot_lead);
+        if (std::abs(vel_dir_yaw) > std::abs(target_yaw)) {
+          target_yaw = vel_dir_yaw;
+        }
+      }
+    }
+
+    const double target_pan = std::clamp(target_yaw, -max_pan, max_pan);
+    publish_head_pan_velocity_step(target_pan);
+  }
+
+  void cmd_vel_callback(const geometry_msgs::msg::Twist::SharedPtr msg)
+  {
+    if (!msg) return;
+    {
+      std::lock_guard<std::mutex> lock(servo_mutex_);
+      latest_cmd_vx_     = msg->linear.x;
+      latest_cmd_vy_     = msg->linear.y;
+      latest_cmd_wz_     = msg->angular.z;
+      last_cmd_vel_time_ = get_clock()->now();
+      has_cmd_vel_       = true;
+    }
+
+    const uint64_t nav_id = active_navigation_id_.load();
+    if (nav_id == 0 || is_current_navigation_planning(nav_id)) return;
+
+    bool has_path = false;
+    std::vector<Point2D> path;
+    {
+      std::lock_guard<std::mutex> lock(path_mutex_);
+      has_path = has_path_;
+      path     = path_;
+    }
+    if (!has_path) return;
+
+    Point2D robot;
+    double robot_yaw = 0.0;
+    if (get_robot_pose(robot, robot_yaw)) {
+      update_head_pan_along_path(path, robot, robot_yaw);
+    }
+  }
+
+  void dwa_local_plan_callback(const nav_msgs::msg::Path::SharedPtr msg)
+  {
+    const uint64_t nav_id = active_navigation_id_.load();
+    if (nav_id == 0) return;
+    if (is_current_navigation_planning(nav_id)) return;
+
+    bool has_path = false;
+    std::vector<Point2D> global_path;
+    {
+      std::lock_guard<std::mutex> lock(path_mutex_);
+      has_path            = has_path_;
+      global_path         = path_;
+      last_dwa_plan_time_ = get_clock()->now();
+      has_dwa_plan_       = true;
+    }
+    if (!has_path) return;
+
+    Point2D robot;
+    double robot_yaw = 0.0;
+    if (!get_robot_pose(robot, robot_yaw)) return;
+
+    if (!msg || msg->poses.empty()) {
+      update_head_pan_along_path(global_path, robot, robot_yaw);
+      return;
+    }
+
+    std::vector<Point2D> local_pts;
+    local_pts.reserve(msg->poses.size());
+    for (const auto & ps : msg->poses) {
+      local_pts.push_back({ps.pose.position.x, ps.pose.position.y});
+    }
+
+    update_head_pan_along_path(local_pts, robot, robot_yaw);
+  }
+
+  void goal_reached_callback(const std_msgs::msg::Bool::SharedPtr msg)
+  {
+    if (!msg || !msg->data) return;
+
+    const uint64_t nav_id = active_navigation_id_.load();
+    if (nav_id == 0) return;
+    if (is_current_navigation_planning(nav_id)) return;
+
+    bool has_path = false;
+    {
+      std::lock_guard<std::mutex> lock(path_mutex_);
+      has_path = has_path_;
+    }
+    if (!has_path) return;
+
+    RCLCPP_INFO(get_logger(), "Global goal reached (notified by local planner)");
+    finish_navigation(nav_id, NavigationFinishReason::Success);
   }
 
   void request_start_servo_then_plan(
@@ -375,49 +778,12 @@ private:
       return;
     }
 
-    if (!move_servo_client_->service_is_ready()) {
-      RCLCPP_WARN(get_logger(),
-        "Service %s not available; continuing navigation without head tilt-up",
-        get_parameter("move_servo_service").as_string().c_str());
-      request_plan(nav_id, goal);
-      return;
-    }
-
-    const double timeout_sec =
-      std::max(0.1, get_parameter("move_servo_timeout_sec").as_double());
     const double tilt = get_parameter("navigation_start_tilt").as_double();
-
-    auto request = std::make_shared<MoveServo::Request>();
-    request->pan = 0.0f;
-    request->tilt = static_cast<float>(tilt);
-
-    {
-      std::lock_guard<std::mutex> lock(servo_mutex_);
-      start_servo_pending_ = true;
-      pending_start_servo_nav_id_ = nav_id;
-      if (start_servo_timeout_timer_) {
-        start_servo_timeout_timer_->cancel();
-      }
-      start_servo_timeout_timer_ = create_wall_timer(
-        std::chrono::duration<double>(timeout_sec),
-        [this, nav_id, goal]() {
-          handle_start_servo_timeout(nav_id, goal);
-        });
-    }
-
-    try {
-      move_servo_client_->async_send_request(
-        request,
-        [this, nav_id, goal, tilt](rclcpp::Client<MoveServo>::SharedFuture future) {
-          handle_start_servo_response(nav_id, goal, tilt, future);
-        });
-    } catch (const std::exception & ex) {
-      cancel_pending_start_servo(nav_id);
-      RCLCPP_WARN(get_logger(),
-        "Failed to call /move_servo tilt %.3f before navigation: %s; continuing",
-        tilt, ex.what());
-      request_plan(nav_id, goal);
-    }
+    publish_head_trajectory(0.0, tilt, 0.5, true);
+    RCLCPP_INFO(get_logger(),
+      "Published head trajectory (pan=0.000, tilt=%.3f) via %s; starting navigation",
+      tilt, get_parameter("head_trajectory_topic").as_string().c_str());
+    request_plan(nav_id, goal);
   }
 
   void handle_start_servo_response(
@@ -541,45 +907,49 @@ private:
       return;
     }
 
+    const double pan  = get_parameter("navigation_finish_pan").as_double();
     const double tilt = get_parameter("navigation_finish_tilt").as_double();
+    // まず JTC 側のコマンド目標値を初期位置 (0.0, 0.0) にリセットして速度を 0 に停止
+    publish_head_trajectory(pan, tilt, 0.2, true, 0.0, 0.0);
 
-    if (!move_servo_client_->service_is_ready()) {
-      RCLCPP_WARN(get_logger(),
-        "Service %s not available; failed to restore head tilt after %s",
-        get_parameter("move_servo_service").as_string().c_str(), reason.c_str());
-      return;
+    if (get_parameter("recalibrate_pan_on_finish").as_bool()) {
+      if (calibrate_pan_client_ &&
+          calibrate_pan_client_->wait_for_service(std::chrono::milliseconds(500)))
+      {
+        RCLCPP_INFO(get_logger(),
+          "Requesting Pan-axis recalibration via %s after %s...",
+          get_parameter("calibrate_pan_service").as_string().c_str(),
+          reason.c_str());
+        auto req = std::make_shared<std_srvs::srv::Trigger::Request>();
+        auto future = calibrate_pan_client_->async_send_request(req);
+        const double timeout_sec = std::max(
+          2.0, get_parameter("calibrate_pan_timeout_sec").as_double());
+        const auto status = future.wait_for(std::chrono::duration<double>(timeout_sec));
+        if (status == std::future_status::ready) {
+          const auto res = future.get();
+          if (res && res->success) {
+            RCLCPP_INFO(get_logger(),
+              "Pan-axis recalibration succeeded: %s", res->message.c_str());
+          } else {
+            RCLCPP_WARN(get_logger(),
+              "Pan-axis recalibration reported failure: %s",
+              res ? res->message.c_str() : "null response");
+          }
+        } else {
+          RCLCPP_WARN(get_logger(),
+            "Pan-axis recalibration timed out after %.1f s", timeout_sec);
+        }
+      } else {
+        RCLCPP_WARN(get_logger(),
+          "Service %s is not available; falling back to trajectory restore",
+          get_parameter("calibrate_pan_service").as_string().c_str());
+      }
     }
 
-    auto request = std::make_shared<MoveServo::Request>();
-    request->pan = 0.0f;
-    request->tilt = static_cast<float>(tilt);
-
-    try {
-      move_servo_client_->async_send_request(
-        request,
-        [this, reason, tilt](rclcpp::Client<MoveServo>::SharedFuture future) {
-          bool success = false;
-          try {
-            const auto response = future.get();
-            success = response && response->success;
-          } catch (const std::exception & ex) {
-            RCLCPP_WARN(get_logger(),
-              "MoveServo restore tilt %.3f after %s failed: %s",
-              tilt, reason.c_str(), ex.what());
-            return;
-          }
-
-          if (!success) {
-            RCLCPP_WARN(get_logger(),
-              "MoveServo restore tilt %.3f after %s did not report success",
-              tilt, reason.c_str());
-          }
-        });
-    } catch (const std::exception & ex) {
-      RCLCPP_WARN(get_logger(),
-        "Failed to call /move_servo restore tilt %.3f after %s: %s",
-        tilt, reason.c_str(), ex.what());
-    }
+    publish_head_trajectory(pan, tilt, 0.3, true, 0.0, 0.0);
+    RCLCPP_INFO(get_logger(),
+      "Published restore head trajectory (pan=%.3f, tilt=%.3f) after %s",
+      pan, tilt, reason.c_str());
   }
 
   void finish_navigation(uint64_t nav_id, NavigationFinishReason reason)
@@ -594,11 +964,17 @@ private:
     cancel_plan_retry();
 
     {
+      std::lock_guard<std::mutex> lock(servo_mutex_);
+      has_last_head_cmd_ = false;
+    }
+
+    {
       std::lock_guard<std::mutex> lock(path_mutex_);
       path_.clear();
       path_frame_id_.clear();
       has_path_ = false;
       position_reached_ = false;
+      has_dwa_plan_ = false;
     }
 
     publish_execute(false);
@@ -613,24 +989,24 @@ private:
     switch (reason) {
       case NavigationFinishReason::Success:
         RCLCPP_INFO(get_logger(), "Navigation succeeded");
+        send_finish_servo("navigation success");
         if (goal_handle && goal_handle->is_active()) {
           goal_handle->succeed(std::make_shared<NavigateToPose::Result>());
         }
-        send_finish_servo("navigation success");
         break;
       case NavigationFinishReason::Fatal:
         RCLCPP_FATAL(get_logger(), "Navigation finished with fatal failure");
+        send_finish_servo("navigation fatal");
         if (goal_handle && goal_handle->is_active()) {
           goal_handle->abort(std::make_shared<NavigateToPose::Result>());
         }
-        send_finish_servo("navigation fatal");
         break;
       case NavigationFinishReason::Cancel:
         RCLCPP_INFO(get_logger(), "Navigation cancelled");
+        send_finish_servo("navigation cancel");
         if (goal_handle && goal_handle->is_canceling()) {
           goal_handle->canceled(std::make_shared<NavigateToPose::Result>());
         }
-        send_finish_servo("navigation cancel");
         break;
     }
   }
@@ -715,6 +1091,7 @@ private:
           nav_msgs::msg::Path global_path;
           global_path.header.stamp    = now();
           global_path.header.frame_id = response->plan.header.frame_id;
+          std::vector<Point2D> initial_path;
 
           {
             std::lock_guard<std::mutex> lock(path_mutex_);
@@ -727,6 +1104,8 @@ private:
             }
             path_frame_id_ = response->plan.header.frame_id;
             has_path_      = true;
+            has_dwa_plan_  = false;
+            initial_path   = path_;
 
             if (!global_path.poses.empty()) {
               global_path.poses.back().pose.orientation = goal.pose.orientation;
@@ -735,6 +1114,12 @@ private:
 
           current_plan_pub_->publish(global_path);
           publish_execute_for_navigation(nav_id, true);
+
+          Point2D robot;
+          double robot_yaw = 0.0;
+          if (get_robot_pose(robot, robot_yaw)) {
+            update_head_pan_along_path(initial_path, robot, robot_yaw);
+          }
 
           RCLCPP_INFO(get_logger(), "Global path published: %zu poses",
             global_path.poses.size());
@@ -768,6 +1153,7 @@ private:
     bool has_path;
     bool position_reached;
     double goal_yaw;
+    bool has_recent_dwa_plan = false;
     {
       std::lock_guard<std::mutex> lock(path_mutex_);
       path             = path_;
@@ -775,6 +1161,9 @@ private:
       has_path         = has_path_;
       position_reached = position_reached_;
       goal_yaw         = goal_yaw_;
+      if (has_dwa_plan_) {
+        has_recent_dwa_plan = (get_clock()->now() - last_dwa_plan_time_).seconds() < 0.25;
+      }
     }
 
     if (!has_path || path.empty()) return;
@@ -797,6 +1186,7 @@ private:
         finish_navigation(nav_id, NavigationFinishReason::Success);
         return;
       }
+      update_head_pan_along_path(path, robot, robot_yaw);
       // Still rotating toward goal yaw — keep executing without replanning
       publish_execute_for_navigation(nav_id, true);
       return;
@@ -808,12 +1198,16 @@ private:
         std::lock_guard<std::mutex> lock(path_mutex_);
         position_reached_ = true;
       }
+      update_head_pan_along_path(path, robot, robot_yaw);
       publish_execute_for_navigation(nav_id, true);
       return;
     }
 
     // Check path points ahead for obstacles
     const size_t nearest_idx   = find_nearest_index(path, robot);
+    if (!has_recent_dwa_plan) {
+      update_head_pan_along_path(path, robot, robot_yaw);
+    }
     const double check_horizon = get_parameter("path_check_horizon").as_double();
     const int    obs_threshold = get_parameter("path_obstacle_threshold").as_int();
     const bool   use_memory    = get_parameter("path_check_use_memory").as_bool();
@@ -1014,12 +1408,19 @@ private:
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr goal_sub_;
   rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr    costmap_sub_;
   rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr    map_sub_;
+  rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr             local_plan_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr             goal_reached_sub_;
+  rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr       cmd_vel_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr    joint_state_sub_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr                current_plan_pub_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr                execute_pub_;
   rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr       augmented_costmap_pub_;
   rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr    blocked_marker_pub_;
+  rclcpp::Publisher<trajectory_msgs::msg::JointTrajectory>::SharedPtr head_trajectory_pub_;
   rclcpp::Client<nav_msgs::srv::GetPlan>::SharedPtr                plan_client_;
   rclcpp::Client<MoveServo>::SharedPtr                             move_servo_client_;
+  rclcpp::CallbackGroup::SharedPtr                                 calib_cb_group_;
+  rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr                calibrate_pan_client_;
   rclcpp::TimerBase::SharedPtr                                     local_plan_timer_;
   rclcpp::TimerBase::SharedPtr                                     decay_timer_;
   rclcpp::TimerBase::SharedPtr                                     start_servo_timeout_timer_;
@@ -1033,6 +1434,8 @@ private:
   bool                            has_path_{false};
   double                          goal_yaw_{0.0};
   bool                            position_reached_{false};
+  bool                            has_dwa_plan_{false};
+  rclcpp::Time                    last_dwa_plan_time_;
 
   std::mutex costmap_mutex_;
   nav_msgs::msg::OccupancyGrid::SharedPtr local_costmap_;
@@ -1051,6 +1454,18 @@ private:
   std::mutex servo_mutex_;
   bool       start_servo_pending_{false};
   uint64_t   pending_start_servo_nav_id_{0};
+  bool       has_last_head_cmd_{false};
+  double     last_cmd_pan_{0.0};
+  double     last_cmd_tilt_{0.0};
+  double     last_cmd_pan_vel_{0.0};
+  bool       has_head_joint_state_{false};
+  double     current_head_pan_{0.0};
+  double     current_head_tilt_{0.0};
+  bool       has_cmd_vel_{false};
+  double     latest_cmd_vx_{0.0};
+  double     latest_cmd_vy_{0.0};
+  double     latest_cmd_wz_{0.0};
+  rclcpp::Time last_cmd_vel_time_;
 
   std::mutex retry_mutex_;
   rclcpp::TimerBase::SharedPtr plan_retry_timer_;

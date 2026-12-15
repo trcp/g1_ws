@@ -53,6 +53,10 @@ def main():
     # LiDAR 再起動
     node.get_logger().info('Reboot LiDAR sensor ...')
     robot_control.robot_service_interface_setting('lidar_driver', False)
+    robot_control.robot_service_interface_setting('chat_go', False)
+    robot_control.robot_service_interface_setting('dex3_service_l', False)
+    robot_control.robot_service_interface_setting('dex3_service_r', False)
+    robot_control.robot_service_interface_setting('unitree_slam', False)
     robot_control.robot_service_interface_setting('lidar_driver', True)
 
     # 頭部センサーの状態を確認

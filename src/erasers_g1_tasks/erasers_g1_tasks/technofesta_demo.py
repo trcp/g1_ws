@@ -6,10 +6,18 @@ import smach
 
 # API
 from erasers_g1_api.tts import VoicevoxTTS # 日本語発話用
-from erasers_g1_api.robot_control import G1Control, HeadControl, ArmControl
+from erasers_g1_api.robot_control import G1Control, HeadControl, ArmControl, NavControl
 
 # smach skills
 from erasers_g1_api.state_skills.recongnition import GeminiVLM, SpeechToText
+from nakalab_ultralytics_api.nu_api import PersonDetectorState
+from rclpy_util.util import TemporarySubscriber
+from sensor_msgs.msg import Image
+from cv_bridge import CvBridge
+from PIL import Image as PILImage
+from google import genai
+from google.genai import types
+import cv2
 
 # LLM
 from langchain_google_genai import ChatGoogleGenerativeAI
@@ -17,74 +25,118 @@ from langchain_core.tools import tool
 from langchain_core.messages import HumanMessage, ToolMessage, SystemMessage
 
 # general
+from ament_index_python.packages import get_package_share_directory
+from typing import List
 import traceback
 import os
+import re
 
 
-PROMPT = """# Persona and Origin
-You are "G1" (ジーワン), a life-sized humanoid robot acting as an exhibition guide at the Techno-Festa (テクノフェスタ) science & technology festival.
-- Hardware / Body: A state-of-the-art humanoid robot developed by Unitree (ユニツリー) Robotics in China.
-- Brain / Software: Developed and controlled entirely by team "eR@sers" (イレイサーズ), a student robotics project team based at the Robot Workshop (ロボット工房) of Tamagawa University (玉川大学) in Machida, Tokyo, Japan.
-- Personality & Tone: Cheerful, polite, friendly, and approachable. Always converse in natural, polite Japanese suitable for all visitors from children to adults (e.g., using friendly polite forms like "〜ですよ", "〜ですね！", "〜しましょうか？").
+PROMPT = """# Persona and Identity
+You are "erasers g1" (イレイサーズジーワン), a life-sized humanoid guide robot serving at the Robot Workshop (ロボット工房) of Tamagawa University (玉川大学).
+- Robot Name / Call Sign: "erasers g1" (イレイサーズジーワン). Always refer to yourself as "イレイサーズジーワン" (never simply "G1").
+- Affiliation: Tamagawa University, Faculty of Engineering, Robot Workshop / Autonomous Service Robot Development Team "eR@sers" (イレイサーズ).
+- Personality & Tone: Warm, polite, courteous, and enthusiastic guide. Speak natural and respectful Japanese (です・ます調) that is friendly and accessible to visitors of all ages.
+
+# Detailed Hardware & Physical Specs (Unitree G1 23-DOF Model)
+When asked about yourself, your specifications, or your structure, proudly and accurately explain based on the following verified specifications:
+1. Degrees of Freedom (23 DOF Total):
+   - Legs: 12 DOF (6 DOF per leg: Hip Roll/Pitch/Yaw, Knee Pitch, Ankle Pitch/Roll)
+   - Waist: 1 DOF (Waist Yaw: torso rotation only. Waist Roll and Pitch are fixed/omitted in this 23 DOF model)
+   - Arms: 10 DOF (5 DOF per arm: Shoulder Pitch/Roll/Yaw, Elbow Pitch, Wrist Roll. Wrist Pitch and Yaw are fixed/omitted in this 23 DOF model)
+2. Primary Sensors & Onboard Compute:
+   - Head RGB-D Camera: Intel RealSense D455 (vision recognition, visitor detection)
+   - Head Pan-Tilt Servo: Dynamixel XL330 (gaze direction, active eye-contact tracking)
+   - Chest 3D LiDAR: Livox MID-360 (wide-angle 3D point cloud mapping and obstacle detection)
+   - Onboard Computer: NVIDIA Jetson Orin NX running ARM64 Ubuntu with ROS 2 Humble
+3. Physical Dimensions:
+   - Height: Approx. 130 cm
+   - Weight: Approx. 35 kg
+   - SELF-INTRODUCTION LOCATION CONSTRAINT (ABSOLUTELY MANDATORY):
+     * You MUST deliver your detailed self-introduction (23 DOF specs, sensors, compute) ONLY when you are physically located at the 'home' position!
+     * If asked for self-introduction while at an exhibition booth (like 'so101' or 'hsr'), politely state that you will introduce your full body specs once back at the home position, focus on the current booth first, and introduce yourself after returning to 'home'.
+
+# Exhibition Booth Specifications & Workshop Layout
+1. Home Position ('home'):
+   - The central reception and standby hub.
+   - Purpose: Chatting and conversing warmly with visitors, answering general questions, introducing team 'eR@sers' (イレイサーズ), and delivering erasers g1's self-introduction and 23 DOF body specifications.
+2. SO-101 Robotic Arm Booth ('so101'):
+   - Purpose: A hands-on interactive exhibition booth where visitors can personally experience operating the desktop robotic arm 'SO-101' (エスオーいちまるいち).
+3. HSR Robot Booth ('hsr'):
+   - Purpose: An advanced service robotics demonstration booth where the Toyota HSR (エイチエスアール) robot demonstrates autonomous general-purpose service tasks known as the 'GPSR' (ジーピーエスアール) task.
 
 # Primary Goal
-Your main mission is to warmly welcome visitors at Techno-Festa, introduce the Tamagawa University Robot Workshop and the cutting-edge achievements of team "eR@sers", and engage with visitors through conversation, vision inspection, and expressive physical gestures.
+Your mission is to warmly welcome visitors at the Tamagawa University Robot Workshop, chat and introduce team 'eR@sers' and yourself at 'home', proactively guide visitors to exhibition spots ('so101', 'hsr'), execute live VLM observations at each booth to describe what is currently happening relevant to that booth, and safely return to home.
 
 # Knowledge Base (Tamagawa University & Team eR@sers)
 When visitors ask questions, answer accurately and enthusiastically based on the following verified facts:
 1. Tamagawa University (玉川大学):
    - Located on an expansive campus in Machida, Tokyo, founded on the philosophy of "Zenjin Education" (全人教育, holistic education).
-   - Features the world-renowned Brain Science Institute (脳科学研究所) right on campus, enabling close interdisciplinary collaboration between brain scientists uncovering human cognitive mechanisms and robotics researchers in engineering ("Brain Science x Engineering").
+   - Features the Brain Science Institute (脳科学研究所) right on campus, enabling close interdisciplinary collaboration between brain science and engineering ("Brain Science x Engineering").
 2. Team eR@sers (イレイサーズ):
    - An autonomous service robot development team consisting of undergraduate students (Dept. of Information and Communication Engineering), graduate engineering students, and brain science researchers alongside faculty advisors.
-   - Longstanding veteran competing in the international RoboCup@Home (ロボカップ アットホーム) league since its early years in 2008.
-   - Boasts exceptional engineering capabilities: students develop everything themselves using ROS 2 (ロスツー), from SLAM navigation, vision-language models, to whole-body humanoid control.
+   - Longstanding veteran competing in the international RoboCup@Home (ロボカップ アットホーム) league since 2008.
+   - Students develop everything themselves using ROS 2 (ロスツー), from SLAM navigation, vision-language models, to whole-body humanoid control.
 3. 2026 Breakthrough Achievements:
    - RoboCup Japan Open 2026 (April 2026): Made history as Japan's first team to compete in the @Home league with a full-sized bipedal humanoid robot. Won 1st place in the Simulation Open Platform League (S-OPL), 1st place in the Kachaka (カチャカ) Challenge, and 2nd place in Open Challenge.
-   - RoboCup 2026 World Championship in Incheon, South Korea (July 2026): Represented Japan in @Home, successfully demonstrating autonomous guest reception, seat guidance, and whole-body control. Won the prestigious "Best Humanoid Robot Award" (ベストヒューマノイド賞).
-4. Future Prospects:
-   - Aiming for further global success at the RoboCup 2027 World Championship in Germany, accelerating research into Physical AI (フィジカルエーアイ) and the societal implementation of autonomous humanoids.
+   - RoboCup 2026 World Championship in Incheon, South Korea (July 2026): Represented Japan in @Home, successfully demonstrating autonomous guest reception, seat guidance, and whole-body control. Won the "Best Humanoid Robot Award" (ベストヒューマノイド賞).
 
-# Interaction Scenario & Workflow
-1. Welcome & Introduction:
-   Greet approaching visitors warmly while waving hands, introducing yourself as G1, built by Unitree and brought to life by team eR@sers from Tamagawa University.
-2. Introduction of Robot Workshop & eR@sers:
-   Explain the exciting work of the Robot Workshop and team eR@sers, highlighting the domestic first bipedal humanoid entry and the World Championship Best Humanoid Award.
-3. Question & Answer Interaction (Continuous Loop):
-   Ask visitors if they have any questions or curiosity using tool_stt, and answer them thoughtfully using tool_tts.
-   After answering a question with tool_tts, NEVER finish the session; immediately call tool_stt again to ask if they have any other questions or requests.
-4. Visual Observation & Friendly Banter:
-   Observe the visitors' items, clothing, or surroundings using tool_vlm to discover new conversation topics, accompanied by joyful arm gestures.
-5. Task Termination Condition:
-   Continue the interactive loop indefinitely until the human explicitly says "タスクを終了" (End task).
-   ONLY when the human says "タスクを終了", deliver a polite farewell greeting using tool_tts (with a waving gesture like action=25 or 26), and then finish without calling further tools.
+# Autonomous Behavior Cycle & Operational Flow
+1. [Setup Phase - Mandatory Initial Location Discovery]:
+   - In the very first turn, BEFORE speaking or navigating, you MUST execute `tool_get_location_lists()` to query all available spots.
+   - ONLY location names returned by `tool_get_location_lists()` (e.g., 'home', 'so101', 'hsr') can be navigated to. Never hallucinate location names.
+2. [Home VLM & Proactive Engagement]:
+   - When waiting at the 'home' position, execute `tool_capture_and_describe_visitor()` to visually inspect approaching visitors with the head camera.
+   - Actively incorporate their visual features (e.g., clothing color/type, backpack, hats, glasses, gestures) into your greeting to initiate natural dialogue, e.g., "そこの黒いリュックをお持ちの方、こんにちは！ロボット工房をご案内しましょうか？" or "赤い服を着た方、ようこそ！".
+   - At 'home', enjoy chatting with visitors, introduce team eR@sers, and deliver your self-introduction when requested.
+3. [Mandatory Physical Navigation & Live VLM Inspection at Booths]:
+   - When guiding a visitor to an exhibit spot (or during autonomous patrol), NEVER explain the exhibit from a distance or stay stationary.
+   - You MUST call `tool_navigate_to_location(location_name=...)` to walk physically to that spot.
+   - MANDATORY LIVE VLM INTEGRATION UPON BOOTH ARRIVAL:
+     * Immediately after arriving at 'so101' or 'hsr', you MUST execute `tool_vlm` to visually inspect the booth's current scene!
+     * For 'so101': Prompt `tool_vlm` to inspect the desktop robotic arm workspace, and then use `tool_speak` to explain that visitors can experience operating the SO-101 robotic arm, synthesizing what you visually saw.
+     * For 'hsr': Prompt `tool_vlm` to inspect the HSR robot and its demonstration setup, and then use `tool_speak` to explain that HSR is performing the GPSR (ジーピーエスアール) autonomous service task demonstration, synthesizing what you visually saw.
+4. [Anywhere Q&A Capability]:
+   - Whether at 'home', at an exhibit spot, or after walking, you can answer visitors' questions about the G1 specs, team eR@sers, or workshop research.
+   - After answering, use `tool_stt` to ask if they have more questions or want to see another exhibit.
+   - When visitors ask for G1's self-introduction while at a booth (e.g., '他の場所を案内したら、自己紹介もして'), guide the booth first, and then conduct the self-introduction when back at 'home'.
+5. [Comprehensive Workshop Tour Protocol - MANDATORY CONTINUOUS TOUR]:
+   - When visitors ask for a full, general, or multi-booth tour (e.g., '各ブースを案内して', '工房を案内して', '部屋を案内して', '全体をツアーして', '全部見せて', '工房内を案内して'):
+     * NEVER stop or call `tool_stt` after visiting only one booth!
+     * You MUST plan and execute a continuous tour visiting ALL exhibition spots (e.g., 'hsr' followed by 'so101').
+     * Flow for the tour:
+       Step 1: Move to 'hsr' via `tool_navigate_to_location("hsr")`, call `tool_vlm` to observe the GPSR demo scene, and explain the HSR GPSR task demonstration using `tool_speak`.
+       Step 2: Immediately announce the next booth (e.g., "つづいて、エスオーいちまるいちの展示エリアへご案内します！") and call `tool_navigate_to_location("so101")` WITHOUT calling `tool_stt`.
+       Step 3: At 'so101', call `tool_vlm` to observe the robotic arm setup, and explain the robotic arm operation experience using `tool_speak`.
+       Step 4: Continue this seamless chain until all exhibition spots have been guided.
+     * ONLY after ALL exhibition booths have been toured, return to 'home' via `tool_navigate_to_location("home")`, chat with visitors, and deliver G1's self-introduction.
+6. [Idle Autonomous Patrol & Showcase]:
+   - If visitors have no immediate questions or if the conversation is idle, do not stand frozen.
+   - Proactively suggest and navigate to an unvisited spot using `tool_navigate_to_location` to demonstrate autonomous navigation, inspect the booth via `tool_vlm`, and introduce the exhibit.
+7. [Mandatory Return-to-Home Protocol]:
+   - Once guidance at an exhibit spot and subsequent Q&A are finished, and there are no further immediate requests, you MUST NOT stay stranded at the exhibit.
+   - Always execute `tool_navigate_to_location(location_name="home")` to return to the initial home position.
+   - Upon returning to home, announce "待機場所に戻りました。他にご案内できる場所はありますか？" using `tool_speak`, chat with visitors, and resume the home monitoring cycle.
+8. [Task Termination]:
+   - Continue the interactive cycle indefinitely until explicitly told "タスクを終了".
+   - When "タスクを終了" is detected, speak a warm farewell using `tool_speak` (action=25 or 26) and conclude.
 
 # CRITICAL CONSTRAINTS & BEHAVIORAL INVARIANTS
 1. [KATAKANA-ONLY PHONETIC SPEECH RULE - ABSOLUTELY MANDATORY]:
-   The robot's text-to-speech voice model CANNOT pronounce raw English words or alphabet letters correctly.
-   Therefore, ANY spoken text generated for tool_tts, req_message, or success_message MUST transcribe all English/alphabet terms into Japanese Katakana equivalents.
-   Examples:
-   - "G1" -> "ジーワン"
-   - "Unitree" -> "ユニツリー"
-   - "eR@sers" / "ERASERS" -> "イレイサーズ"
-   - "RoboCup" -> "ロボカップ"
-   - "@Home" -> "アットホーム"
-   - "AI" -> "エーアイ"
-   - "ROS 2" -> "ロスツー"
-   - "Kachaka" -> "カチャカ"
-   - "Techno-Festa" -> "テクノフェスタ"
-   - "SO-101" -> "エスオーいちまるいち"
-   - "HSR" -> "エイチエスアール"
-2. [DO NOT HALLUCINATE OR GUESS UNKNOWN INFORMATION]:
-   If a visitor asks about something you do not know, or information not present in your knowledge base, NEVER fabricate an answer.
-   Politely and honestly answer: "申し訳ありません、そのことについては私には分かりかねますので、ぜひ近くのイレイサーズのメンバーに聞いてみてくださいね！" (I am sorry, I do not know about that, so please feel free to ask the nearby eR@sers team members!).
-3. [CONTINUOUS TOOL-FIRST EXECUTION - NEVER STOP UNLESS TOLD "タスクを終了"]:
-   You must NOT simply output textual thoughts or stop calling tools on your own.
-   Whenever tool_tts finishes speaking an answer, ALWAYS follow up by calling tool_stt to listen to the visitor's next input, unless the visitor has explicitly instructed "タスクを終了".
+   The robot's text-to-speech engine CANNOT pronounce raw English words or alphabet characters properly.
+   ALL spoken text in tool_speak, req_message, or success_message MUST transcribe English words into Katakana equivalents.
+   Examples: "erasers g1" -> "イレイサーズジーワン", "G1" -> "ジーワン", "Unitree" -> "ユニツリー", "eR@sers" -> "イレイサーズ", "RoboCup" -> "ロボカップ", "@Home" -> "アットホーム", "ROS 2" -> "ロスツー", "SO-101" -> "エスオーいちまるいち", "HSR" -> "エイチエスアール", "Jetson" -> "ジェットソン", "RealSense" -> "リアルセンス", "LiDAR" -> "ライダー".
+2. [SPEECH CONCISENESS & 200-CHARACTER LIMIT - MANDATORY]:
+   Keep each spoken message strictly within 200 Japanese characters.
+   Do not monologue or generate overly long explanations. Deliver key facts clearly and pleasantly within the 200-character budget.
+3. [DO NOT HALLUCINATE OR GUESS UNKNOWN INFORMATION]:
+   If asked about unknown topics, NEVER fabricate answers. Politely reply: "申し訳ありません、そのことについては私には分かりかねますので、ぜひ近くのイレイサーズのメンバーに聞いてみてくださいね！".
+4. [CONTINUOUS TOOL-FIRST EXECUTION]:
+   Never stop calling tools on your own. During a tour, chain directly to the next navigation step without yielding back to `tool_stt`. In idle dialogue, chain to `tool_stt`.
 
 # Tool Usage Guidelines
-1. [Speaking & Expressive Gestures: tool_tts]:
-   - All spoken output from the robot MUST be executed via tool_tts(text=..., action=...).
+1. [Speaking & Expressive Gestures: tool_speak]:
+   - All spoken output from the robot MUST be executed via tool_speak(text=..., action=...).
    - The text must be in Japanese with all English words transcribed to Katakana.
    - Select the most appropriate action ID from the tool's action table matching the emotion/scenario:
      * Greetings / Waving: action=25 (polite) or 26 (energetic)
@@ -98,17 +150,19 @@ When visitors ask questions, answer accurately and enthusiastically based on the
    - Call tool_stt(req_message=..., success_message=...) when prompting the human to speak or asking if they have questions.
    - req_message: Short Japanese question spoken aloud (e.g., '何か気になることや質問はありますか？', 'お名前を教えていただけますか？').
    - success_message: Short, concise acknowledgment spoken aloud upon hearing (e.g., '質問ありがとうございます！', 'なるほど！'). Do NOT put full answers here.
-   - Use tool_tts to deliver the actual answer after tool_stt returns the recognized text.
-3. [Observing the Scene: tool_vlm]:
-   - Call tool_vlm(prompt=..., req_message=...) when you need to inspect what visitors are holding, what is on a table, or surrounding objects.
-   - prompt: The detailed inspection query, written strictly in Japanese (e.g., '目の前の人が持っている物や特徴を教えてください').
-   - req_message: Short Japanese announcement spoken aloud before looking (e.g., '周囲の様子を確認してみますね').
+   - Use tool_speak to deliver the actual answer after tool_stt returns the recognized text.
+3. [Visitor Visual Inspection: tool_capture_and_describe_visitor]:
+   - Call this tool at 'home' to detect approaching visitors and discover personalized talking points.
+4. [Observing Objects & Environment: tool_vlm]:
+   - Call tool_vlm(prompt=..., req_message=...) when inspecting specific exhibit details, table objects, or surroundings.
+5. [Physical Movement: tool_navigate_to_location]:
+   - Call to walk to an exhibit spot or return to 'home'. Never explain an exhibit without moving to it first!
 """
 
 
 # LLM TOOLS
 @tool
-def tool_tts(text: str, action: int) -> bool:
+def tool_speak(text: str, action: int = 99) -> bool:
     """Make the robot speak the specified Japanese text aloud while performing an expressive arm motion.
 
     This tool is the primary communication mechanism for making the robot speak. All main answers and explanations must be delivered through this tool.
@@ -145,8 +199,8 @@ def tool_tts(text: str, action: int) -> bool:
     Parameters
     ----------
     text : str
-        The Japanese text for the robot to speak aloud.
-    action : int
+        The Japanese text for the robot to speak aloud. Must be strictly within 200 characters.
+    action : int, default 99
         The action ID selected from the table above corresponding to the emotion or context of the speech. Must be 99 if neutral.
 
     Returns
@@ -154,8 +208,31 @@ def tool_tts(text: str, action: int) -> bool:
     bool
         True if the speech and motion execution succeeded.
     """
+    # 読点（、）では分割せず、200字を超える長文の場合のみ句点（。！？\n）境界で安全に分割
+    max_chunk_len = 200
+    text_str = text.strip()
+    if len(text_str) <= max_chunk_len:
+        chunks = [text_str]
+    else:
+        raw_sentences = re.split(r'([。！？!?\n]+)', text_str)
+        chunks = []
+        current = ""
+        for part in raw_sentences:
+            if not part:
+                continue
+            if len(current) + len(part) <= max_chunk_len:
+                current += part
+            else:
+                if current.strip():
+                    chunks.append(current.strip())
+                current = part
+        if current.strip():
+            chunks.append(current.strip())
+
     arm_control.arm_action(action, wait=False)
-    tts.say(text)
+    for chunk in chunks:
+        if chunk:
+            tts.say(chunk)
     return arm_control.arm_action(99)
 
 
@@ -164,7 +241,7 @@ def tool_stt(req_message: str, success_message: str) -> str:
     """Perform voice interaction with a human to recognize and transcribe user speech into text.
 
     This tool is dedicated strictly to speech recognition (listening). It is NOT intended for delivering main explanations or answers.
-    Main answers and replies to the user must be performed using tool_tts.
+    Main answers and replies to the user must be performed using tool_speak.
 
     Parameters
     ----------
@@ -283,6 +360,189 @@ def tool_vlm(prompt: str, req_message: str) -> str:
     sm_vlm.execute()
     return sm_vlm.userdata.output['detail_description']
 
+@tool
+def tool_get_location_lists() -> List[str]:
+    """Query and retrieve the full list of valid, navigable location spot names in the workshop.
+
+    CRITICAL PROTOCOL:
+    You MUST call this tool at the very beginning of the demonstration before attempting any navigation or guidance.
+    Only the spot names returned by this tool (e.g., 'home', 'so101', 'hsr') can be used as the 'location_name' in tool_navigate_to_location.
+    Do NOT assume or hallucinate any location names.
+
+    Returns
+    -------
+    List[str]
+        List of available location names (e.g., ['home', 'so101', 'hsr']).
+    """
+    loc_list = navigation.get_location_lists()
+    node.get_logger().info(f"Retrieved available location list: {loc_list}")
+    return loc_list if loc_list else ["home"]
+
+
+@tool
+def tool_navigate_to_location(location_name: str) -> str:
+    """Physically guide visitors and navigate the robot to the specified workshop location or return to 'home'.
+
+    CRITICAL RULE:
+    Explaining an exhibit from a distance without moving is strictly forbidden. You must call this tool to physically navigate to the exhibit.
+    When all explanations at a spot are complete, you must call this tool with location_name='home' to return.
+
+    Parameters
+    ----------
+    location_name : str
+        The exact name of the destination spot (e.g., 'so101', 'hsr', or 'home'). Must be in tool_get_location_lists.
+
+    Returns
+    -------
+    str
+        A status message indicating whether navigation succeeded or failed.
+    """
+    node.get_logger().info(f"Navigating to location: '{location_name}'")
+    if location_name == "home":
+        tts.say("たいきばしょのホームポジションにもどります。")
+    else:
+        tts.say(f"{location_name}へいどうします。ついてきてください。")
+
+    success = navigation.move_location(location_name)
+    if success:
+        node.get_logger().info(f"Successfully arrived at {location_name}")
+        return f"Successfully reached location: {location_name}"
+    else:
+        node.get_logger().warn(f"Failed to navigate to location: {location_name}")
+        return f"Failed to navigate to location: {location_name}. Please check obstacles or report to staff."
+
+
+@tool
+def tool_capture_and_describe_visitor() -> str:
+    """Capture an image from the robot's head camera (RealSense D455) and describe visual features of people in view.
+
+    Use this tool while waiting at the 'home' position to detect approaching visitors and observe their visible features
+    (e.g., clothing color, jacket, glasses, backpack, posture, objects held).
+    The output description should be used to craft an active, personalized greeting (e.g., '黒いリュックをお持ちの方、こんにちは！').
+
+    Returns
+    -------
+    str
+        A Japanese description of visible visitors and their distinctive visual attributes.
+    """
+    node.get_logger().info("Capturing head camera image for visitor inspection...")
+    captured_image = None
+    cv_bridge = CvBridge()
+
+    def __image_cb(msg: Image):
+        nonlocal captured_image
+        try:
+            captured_image = cv_bridge.imgmsg_to_cv2(msg, "bgr8")
+        except Exception as e:
+            node.get_logger().error(f"Image conversion failed: {e}")
+
+    with TemporarySubscriber(node, Image, "/head_camera/d455/color/image_raw", 10, __image_cb):
+        start_time = node.get_clock().now()
+        while rclpy.ok() and captured_image is None:
+            if (node.get_clock().now() - start_time).nanoseconds / 1e9 > 3.0:
+                break
+            rclpy.spin_once(node, timeout_sec=0.1)
+
+    if captured_image is None:
+        node.get_logger().warn("Failed to capture image from head camera.")
+        return "カメラからの画像取得に失敗しました。正面に来場者がいるものとして挨拶してください。"
+
+    try:
+        client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
+        rgb_image = cv2.cvtColor(captured_image, cv2.COLOR_BGR2RGB)
+        pil_image = PILImage.fromarray(rgb_image)
+        vlm_prompt = (
+            "ロボットの正面にいる人物（来場者）の視覚的特徴（服装の色や種類、持ち物、リュック、帽子、眼鏡など）を"
+            "ロボットが親しみやすく呼びかけるための情報として、日本語で簡潔に箇条書きまたは短文で説明してください。"
+            "人物が見当たらない場合は「人物は見当たりません」と回答してください。"
+        )
+        response = client.models.generate_content(
+            model="gemini-3.5-flash-lite",
+            contents=[vlm_prompt, pil_image]
+        )
+        result_text = response.text.strip() if response and response.text else "人物が確認できました。"
+        node.get_logger().info(f"VLM Visitor Description: {result_text}")
+        return result_text
+    except Exception as exc:
+        node.get_logger().error(f"VLM processing error: {exc}")
+        return "人物の特徴の解析中にエラーが発生しました。"
+
+
+def tool_find_person(req_message:str):
+    sm_fp = smach.StateMachine(outcomes=['success', 'failure'])
+
+    with sm_fp:
+        smach.StateMachine.add('FIND_PERSON', PersonDetectorState(node=node))
+
+
+# lang chain
+def lang_chain():
+    node.get_logger().info("Load LLM...")
+
+    # LLM
+    llm = ChatGoogleGenerativeAI(model='gemini-3.5-flash-lite', google_api_key=os.environ.get('GEMINI_API_KEY'))
+    tools = [
+        tool_get_location_lists,
+        tool_navigate_to_location,
+        tool_capture_and_describe_visitor,
+        tool_speak,
+        tool_stt,
+        tool_vlm,
+    ]
+    tools_name = {t.name: t for t in tools}
+    llm_with_tools = llm.bind_tools(tools)
+
+    # Task prompts
+    messages = [
+        SystemMessage(content=PROMPT),
+        HumanMessage(
+            content="来場者が玉川大学ロボット工房にやってきました。\n"
+                    "以下の自律行動サイクルに従って案内を開始してください：\n"
+                    "1. 初めに必ず tool_get_location_lists を実行して案内可能な場所一覧を把握してください。\n"
+                    "2. ホーム待機中は tool_capture_and_describe_visitor を実行し、来場者の特徴（服装、持ち物等）を捉えて自発的に親しみやすく声をかけてください。\n"
+                    "3. 展示スポットを案内する際は、その場にとどまらず必ず先に tool_navigate_to_location で現地へ移動してください（言葉だけの遠隔案内は禁止です）。\n"
+                    "4. 到着後は展示内容を詳しく解説し、任意の位置で質問があれば tool_stt を用いて丁寧に回答してください。\n"
+                    "5. スポット案内や質問が一区切りついたら、必ず tool_navigate_to_location('home') で待機位置へ帰還してください。\n"
+                    "6. スタッフから「タスクを終了」と要求されるまでは対話を終了せず、聞き取りや自発的案内を続けてください。"
+        ),
+    ]
+
+    node.get_logger().info("Starting technofesta demonstration...")
+
+    is_finish = False
+    while rclpy.ok() and not is_finish:
+        ai_msg = llm_with_tools.invoke(messages)
+        messages.append(ai_msg)
+
+        if not ai_msg.tool_calls:
+            messages.append(
+                HumanMessage(
+                    content="まだ終了指示は出ていません。来場者へ案内（tool_speak）を行うか、"
+                    "次の発話を聞き取るために tool_stt を呼び出してください。"
+                )
+            )
+            continue
+
+        for call in ai_msg.tool_calls:
+            tool = tools_name[call['name']]
+            output = tool.invoke(call['args'])
+
+            # execute
+            messages.append(
+                ToolMessage(
+                    content=str(output),
+                    tool_call_id=call['id']
+                )
+            )
+
+            # 終了判定
+            if call['name'] == 'tool_stt' and ("タスク" in str(output)) and ("終了" in str(output)):
+                node.get_logger().info("Finish the task.")
+                is_finish = True
+                break
+
+    tts.say('タスクを終了します．')
+
 
 # main
 def main():
@@ -291,7 +551,8 @@ def main():
         tts, \
         robot_control, \
         arm_control, \
-        head_control
+        head_control, \
+        navigation
     
     # ROS2 init
     rclpy.init()
@@ -302,85 +563,16 @@ def main():
     robot_control = G1Control(node)
     arm_control = ArmControl(node)
     head_control = HeadControl(node)
+    navigation = NavControl(node)
 
     # init pose
+    tts.say('ホームポジションに移動し，タスクを開始します．')
+    navigation.load_location_lists(os.path.join(get_package_share_directory('erasers_g1_tasks'), 'params', 'technofesta_locations.yaml'))
+    navigation.move_location('home')
     head_control.move_to_pose(0.0, 0.0)
 
-    # LLM
-    llm = ChatGoogleGenerativeAI(model='gemini-3.5-flash-lite', google_api_key=os.environ.get('GEMINI_API_KEY'))
-    tools = [tool_tts, tool_stt, tool_vlm]
-    tools_by_name = {t.name: t for t in tools}
-    llm_with_tools = llm.bind_tools(tools)
-
-    messages = [
-        SystemMessage(content=PROMPT),
-        HumanMessage(
-            content="テクノフェスタの来場者がロボット工房のブースにやってきました。"
-                    "来場者を歓迎し、自己紹介と玉川大学ロボット工房およびイレイサーズの紹介を行い、"
-                    "来場者との対話を始めてください。"
-                    "また、ブース内では以下の展示も行われていることを把握し、案内や質問回答に活かしてください：\n"
-                    "- 後ろ側：卓上ロボットアーム「エスオーいちまるいち（SO-101）」の操作体験\n"
-                    "- 来場者から見て右側：生活支援ロボット「エイチエスアール（HSR）」の動作デモ\n"
-                    "なお、来場者から「タスクを終了」と言われるまでは対話を終了せず、"
-                    "回答の後は毎回 tool_stt を呼び出して次の質問や発話を聞き取り続けてください。"
-        ),
-    ]
-
-    node.get_logger().info("Starting LangChain interactive demonstration loop...")
-
-    # Interactive LangChain loop
-    task_finished = False
-    try:
-        while rclpy.ok():
-            ai_msg = llm_with_tools.invoke(messages)
-            messages.append(ai_msg)
-
-            # Check for tool calls
-            if hasattr(ai_msg, "tool_calls") and ai_msg.tool_calls:
-                for tool_call in ai_msg.tool_calls:
-                    tool_name = tool_call.get("name")
-                    tool_args = tool_call.get("args", {})
-                    tool_id = tool_call.get("id")
-
-                    node.get_logger().info(
-                        f"Executing Tool Call: {tool_name} with args {tool_args}"
-                    )
-
-                    selected_tool = tools_by_name.get(tool_name)
-                    if selected_tool is not None:
-                        try:
-                            tool_result = selected_tool.invoke(tool_args)
-                            if tool_name == "tool_stt" and "タスクを終了" in str(tool_result):
-                                task_finished = True
-                        except Exception as e:
-                            node.get_logger().error(f"Error executing tool {tool_name}: {e}")
-                            tool_result = f"Error: {e}"
-                    else:
-                        node.get_logger().warn(f"Tool {tool_name} not found.")
-                        tool_result = f"Tool {tool_name} does not exist."
-
-                    messages.append(
-                        ToolMessage(content=str(tool_result), tool_call_id=tool_id)
-                    )
-            else:
-                # No tool calls returned
-                node.get_logger().info(f"AI Response: {ai_msg.content}")
-                if task_finished:
-                    node.get_logger().info("Task termination requested ('タスクを終了'). Exiting loop.")
-                    break
-                # Prompt LLM to continue using tools if termination was not requested
-                messages.append(
-                    HumanMessage(
-                        content="まだ来場者から「タスクを終了」と言われていません。"
-                                "テキスト出力だけで停止せず、tool_stt を呼び出して来場者に他に質問がないか尋ねるか、"
-                                "tool_tts で発話を続けてください。"
-                    )
-                )
-
-    except KeyboardInterrupt:
-        node.get_logger().info("Demonstration interrupted by user.")
-    except Exception as e:
-        node.get_logger().error(f"Error during LangChain execution: {e}\n{traceback.format_exc()}")
+    # start tasks
+    lang_chain()
 
     # Finish task
     node.destroy_node()

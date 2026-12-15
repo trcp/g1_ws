@@ -21,6 +21,7 @@ find_package(std_msgs REQUIRED)
 
 add_library(erasers_g1_hw_controller SHARED
   src/g1_upper_body_hw.cpp
+  src/g1_head_hw.cpp
 )
 
 target_include_directories(erasers_g1_hw_controller PRIVATE

@@ -9,6 +9,7 @@
 
 #include "nav_msgs/msg/occupancy_grid.hpp"
 #include "rclcpp/rclcpp.hpp"
+#include "sensor_msgs/msg/joint_state.hpp"
 #include "sensor_msgs/msg/point_cloud2.hpp"
 #include "tf2/exceptions.h"
 #include "tf2_ros/buffer.h"
@@ -105,15 +106,27 @@ public:
     declare_parameter("footprint",            std::string("0.4,0.3"));
     declare_parameter("clearance",            0.1);
     declare_parameter("obstacle_threshold",   50);
-    declare_parameter("realsense_topic",               std::string(""));
-    declare_parameter("realsense_min_obstacle_height", 0.02);
+    declare_parameter("realsense_topic",               std::string("/head_camera/d455/depth/color/points"));
+    declare_parameter("realsense_min_obstacle_height", 0.15);
     declare_parameter("realsense_max_obstacle_height", 1.0);
     declare_parameter("realsense_min_sensor_range",    0.2);
     declare_parameter("free_space_weight",             0.0);
     declare_parameter("unknown_cost",                  0);
+    declare_parameter("joint_states_topic",            std::string("/joint_states"));
+    declare_parameter("pan_joint_name",                std::string("xl330_joint"));
+    declare_parameter("tilt_joint_name",               std::string("d455_joint"));
+    declare_parameter("target_tilt_angle",             0.7);
+    declare_parameter("max_pan_angle",                 0.7);
+    declare_parameter("camera_angle_tolerance",        0.1);
+    declare_parameter("require_camera_angle",          true);
 
     tf_buffer_   = std::make_unique<tf2_ros::Buffer>(get_clock());
     tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
+
+    joint_state_sub_ = create_subscription<sensor_msgs::msg::JointState>(
+      get_parameter("joint_states_topic").as_string(),
+      rclcpp::SensorDataQoS(),
+      std::bind(&LocalCostmapNode::joint_state_callback, this, std::placeholders::_1));
 
     cloud_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
       get_parameter("lidar_topic").as_string(),
@@ -206,14 +219,63 @@ private:
     }
   }
 
+  void joint_state_callback(const sensor_msgs::msg::JointState::SharedPtr msg)
+  {
+    const std::string pan_name  = get_parameter("pan_joint_name").as_string();
+    const std::string tilt_name = get_parameter("tilt_joint_name").as_string();
+    const std::size_t count = std::min(msg->name.size(), msg->position.size());
+
+    std::lock_guard<std::mutex> lock(joint_state_mutex_);
+    for (std::size_t i = 0; i < count; ++i) {
+      if (!std::isfinite(msg->position[i])) continue;
+      if (msg->name[i] == pan_name) {
+        current_pan_ = msg->position[i];
+        has_pan_ = true;
+      } else if (msg->name[i] == tilt_name) {
+        current_tilt_ = msg->position[i];
+        has_tilt_ = true;
+      }
+    }
+  }
+
+  bool is_camera_at_target_angle() const
+  {
+    if (!get_parameter("require_camera_angle").as_bool()) {
+      return true;
+    }
+
+    const double target_tilt = get_parameter("target_tilt_angle").as_double();
+    const double max_pan     = std::abs(get_parameter("max_pan_angle").as_double());
+    const double tolerance   = std::max(0.0, get_parameter("camera_angle_tolerance").as_double());
+
+    std::lock_guard<std::mutex> lock(joint_state_mutex_);
+    if (!has_pan_ || !has_tilt_) {
+      return false;
+    }
+
+    const bool tilt_ok = std::abs(current_tilt_ - target_tilt) <= tolerance;
+    const bool pan_ok  = std::abs(current_pan_) <= (max_pan + tolerance);
+    return tilt_ok && pan_ok;
+  }
+
   void realsense_callback(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
   {
     std::lock_guard<std::mutex> lock(realsense_cache_mutex_);
+    if (!is_camera_at_target_angle()) {
+      realsense_cache_.reset();
+      return;
+    }
     realsense_cache_ = msg;
   }
 
   void cloud_callback(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
   {
+    if (!is_camera_at_target_angle()) {
+      std::lock_guard<std::mutex> lock(realsense_cache_mutex_);
+      realsense_cache_.reset();
+      return;
+    }
+
     const std::string odom_frame = get_parameter("local_costmap_frame").as_string();
     const std::string base_frame = get_parameter("robot_base_frame").as_string();
 
@@ -310,12 +372,19 @@ private:
 
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr realsense_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr  joint_state_sub_;
   rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr     costmap_pub_;
   std::unique_ptr<tf2_ros::Buffer>            tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
 
   sensor_msgs::msg::PointCloud2::SharedPtr realsense_cache_;
   std::mutex realsense_cache_mutex_;
+
+  mutable std::mutex joint_state_mutex_;
+  double current_pan_{0.0};
+  double current_tilt_{0.0};
+  bool   has_pan_{false};
+  bool   has_tilt_{false};
 };
 
 }  // namespace erasers_g1_machida_navigation

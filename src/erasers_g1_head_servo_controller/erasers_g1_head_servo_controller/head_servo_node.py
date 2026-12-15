@@ -19,6 +19,9 @@ ADDR_OPERATING_MODE = 11
 ADDR_CURRENT_LIMIT = 38
 ADDR_TORQUE_ENABLE = 64
 ADDR_HARDWARE_ERROR_STATUS = 70
+ADDR_POSITION_D_GAIN = 80
+ADDR_POSITION_I_GAIN = 82
+ADDR_POSITION_P_GAIN = 84
 ADDR_GOAL_CURRENT = 102
 ADDR_PROFILE_VELOCITY = 112
 ADDR_GOAL_POSITION = 116
@@ -40,9 +43,12 @@ HW_ERR_OVERLOAD = 0x20
 
 PULSE_PER_REV = 4096
 RAD_PER_PULSE = 2.0 * math.pi / PULSE_PER_REV
+# XL330 Profile Velocity unit: 0.229 rev/min = 0.229 * 2*pi / 60 rad/s
+RAD_PER_SEC_PER_VEL_UNIT = 0.229 * 2.0 * math.pi / 60.0
 MIN_EXTENDED_PULSE = -1048575
 MAX_EXTENDED_PULSE = 1048575
 RECONNECT_PERIOD_SEC = 1.0
+HEALTH_CHECK_PERIOD_SEC = 1.0
 
 PAN_JOINT_NAME = 'xl330_joint'
 TILT_JOINT_NAME = 'd455_joint'
@@ -58,6 +64,14 @@ class HeadServoNode(Node):
         self.declare_parameter('tilt_id', 2)
         self.declare_parameter('publish_rate', 10.0)
         self.declare_parameter('normal_current_limit_mA', 600)
+        self.declare_parameter('pan_current_limit_mA', 950)
+        self.declare_parameter('tilt_current_limit_mA', 700)
+        self.declare_parameter('pan_p_gain', 800)
+        self.declare_parameter('pan_i_gain', 120)
+        self.declare_parameter('pan_d_gain', 400)
+        self.declare_parameter('tilt_p_gain', 600)
+        self.declare_parameter('tilt_i_gain', 50)
+        self.declare_parameter('tilt_d_gain', 300)
         self.declare_parameter('auto_calibrate', True)
         self.declare_parameter('calib_velocity', 60)
         self.declare_parameter('calib_step_pulse', 8)
@@ -77,6 +91,7 @@ class HeadServoNode(Node):
         self.declare_parameter('pan_dir', -1)
         self.declare_parameter('tilt_dir', 1)
         self.declare_parameter('profile_velocity', 1000)
+        self.declare_parameter('move_profile_velocity', 80)
 
         self.dx_path = self.get_parameter('dx_path').value
         self.baudrate = int(self.get_parameter('baudrate').value)
@@ -85,6 +100,16 @@ class HeadServoNode(Node):
         publish_rate = float(self.get_parameter('publish_rate').value)
         self.normal_current_limit_mA = max(
             100, int(self.get_parameter('normal_current_limit_mA').value))
+        self.pan_current_limit_mA = max(
+            100, int(self.get_parameter('pan_current_limit_mA').value))
+        self.tilt_current_limit_mA = max(
+            100, int(self.get_parameter('tilt_current_limit_mA').value))
+        self.pan_p_gain = max(0, int(self.get_parameter('pan_p_gain').value))
+        self.pan_i_gain = max(0, int(self.get_parameter('pan_i_gain').value))
+        self.pan_d_gain = max(0, int(self.get_parameter('pan_d_gain').value))
+        self.tilt_p_gain = max(0, int(self.get_parameter('tilt_p_gain').value))
+        self.tilt_i_gain = max(0, int(self.get_parameter('tilt_i_gain').value))
+        self.tilt_d_gain = max(0, int(self.get_parameter('tilt_d_gain').value))
         self.auto_calibrate = bool(self.get_parameter('auto_calibrate').value)
         self.calib_velocity = max(10, int(self.get_parameter('calib_velocity').value))
         self.calib_step_pulse = max(1, int(self.get_parameter('calib_step_pulse').value))
@@ -107,6 +132,8 @@ class HeadServoNode(Node):
             int(self.get_parameter('tilt_dir').value), 'tilt_dir')
         self.profile_velocity = max(
             0, int(self.get_parameter('profile_velocity').value))
+        self.move_profile_velocity = max(
+            10, int(self.get_parameter('move_profile_velocity').value))
 
         if publish_rate <= 0.0:
             self.get_logger().warn(
@@ -118,9 +145,23 @@ class HeadServoNode(Node):
         self.port_open = False
         self.is_connected = False
         self.last_connect_attempt = 0.0
+        self.last_pan_goal_pulse = None
+        self.last_tilt_goal_pulse = None
+        self.last_present_pan_pulse = None
+        self.last_present_tilt_pulse = None
+        self.last_pan_profile_vel = None
+        self.last_tilt_profile_vel = None
+        self.last_pan_health_check = 0.0
+        self.last_tilt_health_check = 0.0
+        self.is_calibrating = False
 
         self.joint_state_pub = self.create_publisher(
             JointState, '/joint_states', 10)
+        self.create_subscription(
+            JointState,
+            '/head_joints_control',
+            self._joint_command_callback,
+            10)
         self.create_subscription(
             JointState,
             '/upper_joints_control',
@@ -130,6 +171,10 @@ class HeadServoNode(Node):
             MoveServo, '/move_servo', self._move_servo_callback)
         self.create_service(
             Trigger, '/calibrate_head', self._calibrate_head_service_callback)
+        self.create_service(
+            Trigger, '/calibrate_head_pan', self._calibrate_head_pan_service_callback)
+        self.create_service(
+            Trigger, '/calibrate_head_tilt', self._calibrate_head_tilt_service_callback)
 
         self.get_logger().info(
             'head_servo_node configured: '
@@ -197,6 +242,74 @@ class HeadServoNode(Node):
             self.packet_handler.reboot(self.port_handler, dxl_id)
             time.sleep(0.5)
 
+    def _get_normal_current_limit(self, dxl_id: int) -> int:
+        if dxl_id == self.pan_id:
+            return self.pan_current_limit_mA
+        if dxl_id == self.tilt_id:
+            return self.tilt_current_limit_mA
+        return self.normal_current_limit_mA
+
+    def _apply_pid_gains(
+        self, dxl_id: int, label: str, use_calib_defaults: bool = False
+    ) -> bool:
+        if use_calib_defaults:
+            p_gain, i_gain, d_gain = 400, 0, 0
+        elif dxl_id == self.pan_id:
+            p_gain, i_gain, d_gain = (
+                self.pan_p_gain, self.pan_i_gain, self.pan_d_gain)
+        else:
+            p_gain, i_gain, d_gain = (
+                self.tilt_p_gain, self.tilt_i_gain, self.tilt_d_gain)
+
+        ok_p = self._write2(
+            dxl_id, ADDR_POSITION_P_GAIN, p_gain, f'{label} position P gain')
+        ok_i = self._write2(
+            dxl_id, ADDR_POSITION_I_GAIN, i_gain, f'{label} position I gain')
+        ok_d = self._write2(
+            dxl_id, ADDR_POSITION_D_GAIN, d_gain, f'{label} position D gain')
+        return bool(ok_p and ok_i and ok_d)
+
+    def _check_and_recover_motor(self, dxl_id: int, label: str) -> bool:
+        if not self.is_connected:
+            return False
+        now = time.monotonic()
+        if dxl_id == self.pan_id:
+            if (now - self.last_pan_health_check) < HEALTH_CHECK_PERIOD_SEC:
+                return True
+            self.last_pan_health_check = now
+        elif dxl_id == self.tilt_id:
+            if (now - self.last_tilt_health_check) < HEALTH_CHECK_PERIOD_SEC:
+                return True
+            self.last_tilt_health_check = now
+        hw_err = self._check_hardware_error(dxl_id)
+        if hw_err != 0:
+            self.get_logger().error(
+                f'[{label}] Hardware error 0x{hw_err:02X} detected on ID={dxl_id}. '
+                'Performing auto-recovery reboot...')
+            self.packet_handler.reboot(self.port_handler, dxl_id)
+            time.sleep(0.5)
+            return self._setup_motor(dxl_id, label)
+
+        torque_val, res, _ = self.packet_handler.read1ByteTxRx(
+            self.port_handler, dxl_id, ADDR_TORQUE_ENABLE)
+        if res == COMM_SUCCESS and torque_val == TORQUE_OFF:
+            self.get_logger().warn(
+                f'[{label}] Torque is disabled on ID={dxl_id}. Re-enabling torque...')
+            self._write1(
+                dxl_id, ADDR_TORQUE_ENABLE, TORQUE_ON, f'{label} re-enable torque')
+
+        expected_cur = self._get_normal_current_limit(dxl_id)
+        goal_cur, res_cur, _ = self.packet_handler.read2ByteTxRx(
+            self.port_handler, dxl_id, ADDR_GOAL_CURRENT)
+        if res_cur == COMM_SUCCESS and goal_cur < expected_cur - 10:
+            self.get_logger().warn(
+                f'[{label}] Goal current ({goal_cur} mA) is below normal limit '
+                f'({expected_cur} mA) on ID={dxl_id}. Restoring goal current and PID gains...')
+            self._write2(
+                dxl_id, ADDR_GOAL_CURRENT, expected_cur, f'{label} restore goal current')
+            self._apply_pid_gains(dxl_id, label, use_calib_defaults=False)
+        return True
+
     def _setup_motor(self, dxl_id: int, label: str) -> bool:
         self._recover_hardware_error_if_needed(dxl_id, label)
 
@@ -218,23 +331,29 @@ class HeadServoNode(Node):
             return False
         time.sleep(0.02)
 
-        # EEPROM のハードウェア電流上限は 1000mA に設定 (以降は TORQUE_OFF 不要で ADDR_GOAL_CURRENT にて制御)
+        # EEPROM のハードウェア電流上限は 1200mA に設定 (以降は TORQUE_OFF 不要で ADDR_GOAL_CURRENT にて制御)
+        target_cur_limit = self._get_normal_current_limit(dxl_id)
+        eeprom_cur_limit = max(1200, target_cur_limit)
         if not self._write2(
-            dxl_id, ADDR_CURRENT_LIMIT, 1000,
+            dxl_id, ADDR_CURRENT_LIMIT, eeprom_cur_limit,
             f'{label} max current limit'
         ):
             return False
         time.sleep(0.02)
 
         if not self._write2(
-            dxl_id, ADDR_GOAL_CURRENT, self.normal_current_limit_mA,
+            dxl_id, ADDR_GOAL_CURRENT, target_cur_limit,
             f'{label} goal current'
         ):
             return False
         time.sleep(0.01)
 
+        if not self._apply_pid_gains(dxl_id, label, use_calib_defaults=False):
+            return False
+        time.sleep(0.01)
+
         if not self._write4(
-            dxl_id, ADDR_PROFILE_VELOCITY, self.profile_velocity,
+            dxl_id, ADDR_PROFILE_VELOCITY, self.move_profile_velocity,
             f'{label} profile velocity'
         ):
             return False
@@ -260,6 +379,12 @@ class HeadServoNode(Node):
         ):
             return False
         time.sleep(0.02)
+        if dxl_id == self.pan_id:
+            self.last_pan_goal_pulse = None
+            self.last_pan_profile_vel = self.move_profile_velocity
+        elif dxl_id == self.tilt_id:
+            self.last_tilt_goal_pulse = None
+            self.last_tilt_profile_vel = self.move_profile_velocity
         return True
 
     def _write1(
@@ -351,7 +476,8 @@ class HeadServoNode(Node):
 
         zero_pulse = None
         try:
-            # 1. トルク ON を維持したまま RAM の Goal Current (102) と速度を変更 (脱力・落下防止)
+            # 1. トルク ON を維持したまま RAM の Goal Current (102)、PID ゲイン、速度を変更 (脱力・落下防止)
+            self._apply_pid_gains(dxl_id, axis_name, use_calib_defaults=True)
             self._write2(
                 dxl_id, ADDR_GOAL_CURRENT, cur_limit,
                 f'{axis_name} set calib goal current')
@@ -435,64 +561,112 @@ class HeadServoNode(Node):
             time.sleep(0.15)
 
         finally:
-            # 3. トルク ON を維持したまま通常電流上限と通常速度プロファイルへ復帰
-            self._write2(
-                dxl_id, ADDR_GOAL_CURRENT, self.normal_current_limit_mA,
-                f'{axis_name} restore goal current')
+            # 3. トルク ON を維持したまま通常電流上限・PIDゲイン・通常速度プロファイルへリトライ付きで復帰
+            restore_cur = self._get_normal_current_limit(dxl_id)
+            for _ in range(3):
+                if self._write2(
+                    dxl_id, ADDR_GOAL_CURRENT, restore_cur,
+                    f'{axis_name} restore goal current'
+                ):
+                    break
+                time.sleep(0.02)
+            self._apply_pid_gains(dxl_id, axis_name, use_calib_defaults=False)
             self._write4(
-                dxl_id, ADDR_PROFILE_VELOCITY, self.profile_velocity,
+                dxl_id, ADDR_PROFILE_VELOCITY, self.move_profile_velocity,
                 f'{axis_name} restore velocity')
             time.sleep(0.02)
 
         return zero_pulse
 
-    def _run_auto_calibration(self) -> bool:
-        self.get_logger().info('=== Starting Head Servo Auto Calibration Sequence ===')
+    def _run_auto_calibration(
+        self,
+        calibrate_pan: bool = True,
+        calibrate_tilt: bool = True,
+    ) -> bool:
+        if not self._connect():
+            self.get_logger().error('Cannot run calibration: Dynamixel not connected')
+            return False
 
-        # 1. TILT 軸探索: 上端ストッパー方向 (search_direction = -1: パルス減少方向 = 上回転)
-        tilt_detected = self._find_stopper_zero(
-            self.tilt_id, -1, 'TILT',
-            current_limit_mA=self.calib_current_limit_mA,
-            threshold_mA=self.calib_current_threshold_mA)
-        if tilt_detected is not None:
-            self.tilt_zero = tilt_detected
-            self.get_logger().info(f'TILT zero calibrated to pulse={self.tilt_zero}')
+        self.is_calibrating = True
+        tilt_ok = True
+        pan_ok = True
+        try:
+            self.get_logger().info(
+                '=== Starting Head Servo Auto Calibration Sequence '
+                f'(pan={calibrate_pan}, tilt={calibrate_tilt}) ===')
 
-        # 2. TILT 軸をセンター (0.0 rad) へ移動し、完了まで待機
-        tilt_home_pulse = self._rad_to_pulse(
-            0.0, self.tilt_zero, self.tilt_zero_rad, self.tilt_dir)
-        self.get_logger().info(
-            f'Moving TILT to home position (0.0 rad, pulse={tilt_home_pulse})...')
-        self._command_tilt(0.0)
-        self._wait_until_reached(self.tilt_id, tilt_home_pulse, 'TILT', timeout_sec=2.0)
+            if calibrate_tilt:
+                # 1. TILT 軸探索: 上端ストッパー方向 (search_direction = -1: パルス減少方向 = 上回転)
+                tilt_detected = self._find_stopper_zero(
+                    self.tilt_id, -1, 'TILT',
+                    current_limit_mA=self.calib_current_limit_mA,
+                    threshold_mA=self.calib_current_threshold_mA)
+                if tilt_detected is not None:
+                    self.tilt_zero = tilt_detected
+                    self.get_logger().info(f'TILT zero calibrated to pulse={self.tilt_zero}')
+                else:
+                    tilt_ok = False
 
-        # 3. PAN 軸探索: 右端ストッパー方向 (search_direction = 1: パルス増加方向 = 右回転)
-        pan_detected = self._find_stopper_zero(
-            self.pan_id, 1, 'PAN',
-            current_limit_mA=self.calib_current_limit_mA,
-            threshold_mA=self.calib_current_threshold_mA)
-        if pan_detected is not None:
-            self.pan_zero = pan_detected
-            self.get_logger().info(f'PAN zero calibrated to pulse={self.pan_zero}')
+            # 2. TILT 軸をセンター (0.0 rad) へ移動し、完了まで待機 (PAN 回転時の干渉回避)
+            tilt_home_pulse = self._rad_to_pulse(
+                0.0, self.tilt_zero, self.tilt_zero_rad, self.tilt_dir)
+            self.get_logger().info(
+                f'Moving TILT to home position (0.0 rad, pulse={tilt_home_pulse})...')
+            self._command_tilt(0.0, force=True)
+            self._wait_until_reached(self.tilt_id, tilt_home_pulse, 'TILT', timeout_sec=2.0)
 
-        # 4. 両軸をセンター (0.0 rad, 0.0 rad / 正面水平) へ移動し、完了まで待機
-        pan_home_pulse = self._rad_to_pulse(
-            0.0, self.pan_zero, self.pan_zero_rad, self.pan_dir)
-        self.get_logger().info(
-            f'Moving head to home position (0.0 rad, 0.0 rad -> '
-            f'pan_pulse={pan_home_pulse}, tilt_pulse={tilt_home_pulse})...')
-        self._command_pan(0.0)
-        self._command_tilt(0.0)
-        self._wait_until_reached(self.pan_id, pan_home_pulse, 'PAN', timeout_sec=2.0)
-        self._wait_until_reached(self.tilt_id, tilt_home_pulse, 'TILT', timeout_sec=1.0)
-        self.get_logger().info('=== Head Servo Auto Calibration Completed Successfully ===')
-        return bool(pan_detected is not None and tilt_detected is not None)
+            if calibrate_pan:
+                # 3. PAN 軸探索: 右端ストッパー方向 (search_direction = 1: パルス増加方向 = 右回転)
+                pan_detected = self._find_stopper_zero(
+                    self.pan_id, 1, 'PAN',
+                    current_limit_mA=self.calib_current_limit_mA,
+                    threshold_mA=self.calib_current_threshold_mA)
+                if pan_detected is not None:
+                    self.pan_zero = pan_detected
+                    self.get_logger().info(f'PAN zero calibrated to pulse={self.pan_zero}')
+                else:
+                    pan_ok = False
+
+            # 4. 両軸をセンター (0.0 rad, 0.0 rad / 正面水平) へ移動し、完了まで待機
+            pan_home_pulse = self._rad_to_pulse(
+                0.0, self.pan_zero, self.pan_zero_rad, self.pan_dir)
+            self.get_logger().info(
+                f'Moving head to home position (0.0 rad, 0.0 rad -> '
+                f'pan_pulse={pan_home_pulse}, tilt_pulse={tilt_home_pulse})...')
+            self._command_pan(0.0, force=True)
+            self._command_tilt(0.0, force=True)
+            self._wait_until_reached(self.pan_id, pan_home_pulse, 'PAN', timeout_sec=2.0)
+            self._wait_until_reached(self.tilt_id, tilt_home_pulse, 'TILT', timeout_sec=1.0)
+            self.get_logger().info('=== Head Servo Auto Calibration Completed ===')
+        finally:
+            self.is_calibrating = False
+            self._publish_joint_states_now()
+
+        return bool(pan_ok and tilt_ok)
 
     def _calibrate_head_service_callback(self, request, response):
-        ok = self._run_auto_calibration()
+        ok = self._run_auto_calibration(calibrate_pan=True, calibrate_tilt=True)
         response.success = ok
         response.message = (
-            f'Auto calibration {"succeeded" if ok else "failed"}. '
+            f'Auto calibration (both) {"succeeded" if ok else "failed"}. '
+            f'pan_zero={self.pan_zero}, tilt_zero={self.tilt_zero}'
+        )
+        return response
+
+    def _calibrate_head_pan_service_callback(self, request, response):
+        ok = self._run_auto_calibration(calibrate_pan=True, calibrate_tilt=False)
+        response.success = ok
+        response.message = (
+            f'Auto calibration (pan only) {"succeeded" if ok else "failed"}. '
+            f'pan_zero={self.pan_zero}, tilt_zero={self.tilt_zero}'
+        )
+        return response
+
+    def _calibrate_head_tilt_service_callback(self, request, response):
+        ok = self._run_auto_calibration(calibrate_pan=False, calibrate_tilt=True)
+        response.success = ok
+        response.message = (
+            f'Auto calibration (tilt only) {"succeeded" if ok else "failed"}. '
             f'pan_zero={self.pan_zero}, tilt_zero={self.tilt_zero}'
         )
         return response
@@ -579,7 +753,39 @@ class HeadServoNode(Node):
                 f'{axis} command clipped: {value:.4f} -> {clipped:.4f} rad')
         return clipped
 
-    def _command_pan(self, pan_rad: float) -> bool:
+    def _apply_profile_velocity(
+        self,
+        dxl_id: int,
+        vel_rad_s: float,
+        label: str,
+    ) -> None:
+        if not self.is_connected:
+            return
+        if abs(vel_rad_s) > 1e-3:
+            vel_unit = int(round(abs(vel_rad_s) / RAD_PER_SEC_PER_VEL_UNIT))
+            vel_unit = max(5, min(self.profile_velocity, vel_unit))
+        else:
+            vel_unit = self.move_profile_velocity
+
+        last_vel = (
+            self.last_pan_profile_vel
+            if dxl_id == self.pan_id
+            else self.last_tilt_profile_vel
+        )
+        if last_vel is not None and abs(vel_unit - last_vel) <= 2:
+            return
+        if self._write4(
+            dxl_id, ADDR_PROFILE_VELOCITY, vel_unit, f'{label} profile velocity'
+        ):
+            if dxl_id == self.pan_id:
+                self.last_pan_profile_vel = vel_unit
+            else:
+                self.last_tilt_profile_vel = vel_unit
+
+    def _command_pan(
+        self, pan_rad: float, vel_rad_s: float = 0.0, force: bool = True
+    ) -> bool:
+        self._check_and_recover_motor(self.pan_id, 'pan')
         pan_rad = self._clip_rad(
             pan_rad, self.pan_min_rad, self.pan_max_rad, 'pan')
         pan_pulse = self._rad_to_pulse(
@@ -587,14 +793,23 @@ class HeadServoNode(Node):
             self.pan_zero,
             self.pan_zero_rad,
             self.pan_dir)
+        if (
+            not force
+            and self.last_pan_goal_pulse == pan_pulse
+            and self.last_present_pan_pulse is not None
+            and abs(self.last_present_pan_pulse - pan_pulse) <= 15
+        ):
+            return True
+        self._apply_profile_velocity(self.pan_id, vel_rad_s, 'pan')
         ok = self._write_position(self.pan_id, pan_pulse)
-        # if ok:
-        #     self.get_logger().info(
-        #         f'pan -> {pan_rad:.4f} rad ({math.degrees(pan_rad):.1f} deg), '
-        #         f'pulse={pan_pulse}')
+        if ok:
+            self.last_pan_goal_pulse = pan_pulse
         return ok
 
-    def _command_tilt(self, tilt_rad: float) -> bool:
+    def _command_tilt(
+        self, tilt_rad: float, vel_rad_s: float = 0.0, force: bool = True
+    ) -> bool:
+        self._check_and_recover_motor(self.tilt_id, 'tilt')
         tilt_rad = self._clip_rad(
             tilt_rad, self.tilt_min_rad, self.tilt_max_rad, 'tilt')
         tilt_pulse = self._rad_to_pulse(
@@ -602,39 +817,55 @@ class HeadServoNode(Node):
             self.tilt_zero,
             self.tilt_zero_rad,
             self.tilt_dir)
+        if (
+            not force
+            and self.last_tilt_goal_pulse == tilt_pulse
+            and self.last_present_tilt_pulse is not None
+            and abs(self.last_present_tilt_pulse - tilt_pulse) <= 15
+        ):
+            return True
+        self._apply_profile_velocity(self.tilt_id, vel_rad_s, 'tilt')
         ok = self._write_position(self.tilt_id, tilt_pulse)
-        # if ok:
-        #     self.get_logger().info(
-        #         f'tilt -> {tilt_rad:.4f} rad '
-        #         f'({math.degrees(tilt_rad):.1f} deg), '
-        #         f'pulse={tilt_pulse}')
+        if ok:
+            self.last_tilt_goal_pulse = tilt_pulse
         return ok
 
     def _joint_command_callback(self, msg: JointState) -> None:
+        if self.is_calibrating:
+            return
         success = True
-        for name, pos_rad in zip(msg.name, msg.position):
+        for idx, (name, pos_rad) in enumerate(zip(msg.name, msg.position)):
+            vel_rad = (
+                msg.velocity[idx]
+                if idx < len(msg.velocity) and math.isfinite(msg.velocity[idx])
+                else 0.0
+            )
             if name == PAN_JOINT_NAME:
-                success = self._command_pan(pos_rad) and success
+                success = self._command_pan(pos_rad, vel_rad, force=False) and success
             elif name == TILT_JOINT_NAME:
-                success = self._command_tilt(pos_rad) and success
+                success = self._command_tilt(pos_rad, vel_rad, force=False) and success
         if not success:
             self.get_logger().warn(
                 'Failed to apply one or more joint commands')
 
     def _move_servo_callback(self, request, response):
+        if self.is_calibrating:
+            response.success = False
+            return response
         pan_ok = self._command_pan(request.pan)
         tilt_ok = self._command_tilt(request.tilt)
         response.success = bool(pan_ok and tilt_ok)
         return response
 
-    def _timer_callback(self) -> None:
+    def _publish_joint_states_now(self) -> None:
         if not self._connect():
             return
-
         pan_pulse = self._read_position(self.pan_id)
         tilt_pulse = self._read_position(self.tilt_id)
         if pan_pulse is None or tilt_pulse is None:
             return
+        self.last_present_pan_pulse = pan_pulse
+        self.last_present_tilt_pulse = tilt_pulse
 
         msg = JointState()
         msg.header.stamp = self.get_clock().now().to_msg()
@@ -651,7 +882,13 @@ class HeadServoNode(Node):
                 self.tilt_zero_rad,
                 self.tilt_dir),
         ]
+        msg.velocity = [0.0, 0.0]
         self.joint_state_pub.publish(msg)
+
+    def _timer_callback(self) -> None:
+        if self.is_calibrating:
+            return
+        self._publish_joint_states_now()
 
     def _close_port(self, disable_torque: bool = True) -> None:
         if self.port_open and disable_torque:

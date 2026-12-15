@@ -38,8 +38,8 @@ upper_body_controller:
 head_controller:
   ros__parameters:
     joints: [xl330_joint, d455_joint]
-    command_interfaces: [position]
-    state_interfaces: [position]
+    command_interfaces: [position, velocity]
+    state_interfaces: [position, velocity]
     action_monitor_rate: 20.0
     allow_partial_joints_goal: false
     constraints:

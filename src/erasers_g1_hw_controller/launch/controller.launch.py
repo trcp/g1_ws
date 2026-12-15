@@ -61,9 +61,7 @@ def _controllers(context):
         parameters=[config, {'robot_description': description, 'use_sim_time': sim_time}],
         output='screen', emulate_tty=True,
     )
-    names = ['joint_state_broadcaster', 'upper_body_controller']
-    if mock:
-        names.append('head_controller')
+    names = ['joint_state_broadcaster', 'upper_body_controller', 'head_controller']
     spawners = [Node(
         package='controller_manager', executable='spawner',
         arguments=[name, '--controller-manager', '/controller_manager',

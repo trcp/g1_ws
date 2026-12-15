@@ -30,6 +30,8 @@ def generate_launch_description():
         'erasers_g1_head_servo_controller')
     erasers_g1_hw_controller_pkg_share_dir = get_package_share_directory(
         'erasers_g1_hw_controller')
+    erasers_g1_machida_navigation_pkg_share_dir = get_package_share_directory(
+        'erasers_g1_machida_navigation')
     rosbridge_server_pkg_share_dir = get_package_share_directory('rosbridge_server')
     default_voicevox_root = os.path.expanduser('~/colcon_ws/voicevox')
     default_robot_model = os.path.join(
@@ -46,6 +48,8 @@ def generate_launch_description():
         erasers_g1_description_pkg_share_dir, 'launch', 'display.launch.py')
     default_controller_launch = os.path.join(
         erasers_g1_hw_controller_pkg_share_dir, 'launch', 'controller.launch.py')
+    default_navigation_launch = os.path.join(
+        erasers_g1_machida_navigation_pkg_share_dir, 'launch', 'machida_navigation.launch.py')
     default_rosbridge_launch = os.path.join(
         rosbridge_server_pkg_share_dir, 'launch', 'rosbridge_websocket_launch.xml')
     default_use_emc = os.environ.get('USE_EMC', 'false').lower().strip('\'"')
@@ -209,11 +213,18 @@ def generate_launch_description():
             'use_sim_time': 'false',
         }.items(),
     )
+    include_navigation = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(default_navigation_launch),
+        launch_arguments={
+            'map_name': 'room_220',
+        }.items(),
+    )
     # rosbridge の既存 XML Launch を読み込むため、対応するローダーを維持する。
     include_rosbridge = IncludeLaunchDescription(
         AnyLaunchDescriptionSource(default_rosbridge_launch),
     )
     ld.add_action(include_display)
+    #ld.add_action(include_navigation)
     ld.add_action(include_rosbridge)
 
 
@@ -407,7 +418,7 @@ def generate_launch_description():
         emulate_tty=True,
         remappings=person_pose_remappings,
         parameters=[
-            {'run_detect': False},
+            {'run_detect': True},
             {'model_path':'/tmp/yolo26l-pose.pt'}
         ],
     )
@@ -436,7 +447,7 @@ def generate_launch_description():
         emulate_tty=True,
         remappings=object_seg_pose_remappings,
         parameters=[{
-            'run_detect': False,
+            'run_detect': True,
             'model_path': '/tmp/yolo26l-seg.pt',
             'device': 'cuda',
             'confidence': 0.45,
