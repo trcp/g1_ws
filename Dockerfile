@@ -30,13 +30,13 @@ FROM gai313/ubuntu:${OS}.${TARGETARCH} AS base_build
 # ==================
 # g1 base image
 # ==================
-FROM gai313/jetson:l4t-${L4T_VERSION}.soc-${JETSON_SOC}-runtime-pytorch AS g1_base_nvidia_is_true
+FROM gai313/jetson:l4t-${L4T_VERSION}.soc-${JETSON_SOC}-devel AS g1_base_nvidia_is_true
 
 # =====================
 # katana base image
 # =====================
-FROM gai313/ros:${ROS}.amd64                                                   AS katana_base_nvidia_is_false
-FROM gai313/ros:${ROS}.amd64.cuda${CUDA_VERSION}-cudnn${CUDNN_VERSION}-runtime AS katana_base_nvidia_is_true
+FROM gai313/ros:${ROS}.amd64                                                 AS katana_base_nvidia_is_false
+FROM gai313/ros:${ROS}.amd64.cuda${CUDA_VERSION}-cudnn${CUDNN_VERSION}-devel AS katana_base_nvidia_is_true
 
 # =======================
 # ONNXRUNTIME base image
@@ -643,6 +643,10 @@ COPY --from=glim /usr/local/share/glim /usr/local/share/glim
 # Install onnxruntime & update ldconfig
 USER root
 RUN ldconfig
+ENV CUDA_HOME=/usr/local/cuda
+ENV CUDAToolkit_ROOT=/usr/local/cuda
+ENV PATH=/usr/local/cuda/bin:${PATH}
+ENV LD_LIBRARY_PATH=/usr/local/cuda/lib64:/usr/local/cuda/targets/aarch64-linux/lib:${LD_LIBRARY_PATH}
 # Install requirements Python packages
 USER $USERNAME
 RUN pip install voicevox/*.whl &&\
