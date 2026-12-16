@@ -79,6 +79,19 @@ def set_operating_mode(
             f'[WARN] ID {dxl_id} operating mode error: '
             f'{packet.getRxPacketError(error)}'
         )
+    if operating_mode == calib_config.OPERATING_MODE_POSITION:
+        for addr, target, label in (
+            (calib_config.ADDR_MIN_POSITION_LIMIT, 0, 'min position limit'),
+            (calib_config.ADDR_MAX_POSITION_LIMIT, calib_config.PULSE_PER_REV - 1, 'max position limit'),
+        ):
+            cur, r_read, e_read = packet.read4ByteTxRx(port, dxl_id, addr)
+            if r_read != COMM_SUCCESS or e_read != 0 or cur != target:
+                r_wr, e_wr = packet.write4ByteTxRx(port, dxl_id, addr, target)
+                if r_wr != COMM_SUCCESS:
+                    print(f'[WARN] ID {dxl_id} {label} write failed: {packet.getTxRxResult(r_wr)}')
+                elif e_wr:
+                    print(f'[WARN] ID {dxl_id} {label} error: {packet.getRxPacketError(e_wr)}')
+                time.sleep(0.02)
 
 
 def read_position(port: PortHandler, packet: PacketHandler, dxl_id: int) -> int:

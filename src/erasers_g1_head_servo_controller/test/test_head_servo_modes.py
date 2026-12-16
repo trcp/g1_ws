@@ -225,10 +225,14 @@ class TestHeadServoModes(unittest.TestCase):
         self.assertEqual(node_m5._clamp_pulse(2000000), 1048575)
 
     def test_setup_motor_skips_current_registers_in_mode3(self):
-        """Mode 3 の _setup_motor が電流制限レジスタに書き込まないことを確認する。"""
+        """Mode 3 の _setup_motor が電流制限レジスタに書き込まず、EEPROM 範囲を 0..4095 に保証することを確認する。"""
         node = _make_bare_node(operating_mode=3)
         node.packet_handler.read1ByteTxRx.return_value = (0, 0, 0)
-        node.packet_handler.read4ByteTxRx.return_value = (2048, 0, 0)
+        node.packet_handler.read4ByteTxRx.side_effect = [
+            (1536, 0, 0),  # ADDR_MIN_POSITION_LIMIT
+            (2560, 0, 0),  # ADDR_MAX_POSITION_LIMIT
+            (2738, 0, 0),  # ADDR_PRESENT_POSITION
+        ]
         node.packet_handler.write1ByteTxRx.return_value = (0, 0)
         node.packet_handler.write2ByteTxRx.return_value = (0, 0)
         node.packet_handler.write4ByteTxRx.return_value = (0, 0)
@@ -242,6 +246,10 @@ class TestHeadServoModes(unittest.TestCase):
         written_2byte_addrs = [
             call.args[2] for call in node.packet_handler.write2ByteTxRx.call_args_list
         ]
+        written_4byte = [
+            (call.args[2], call.args[3])
+            for call in node.packet_handler.write4ByteTxRx.call_args_list
+        ]
         self.assertIn(head_servo_node.ADDR_OPERATING_MODE, written_1byte_addrs)
         mode_writes = [
             call.args[3]
@@ -251,6 +259,29 @@ class TestHeadServoModes(unittest.TestCase):
         self.assertEqual(mode_writes, [3])
         self.assertNotIn(head_servo_node.ADDR_CURRENT_LIMIT, written_2byte_addrs)
         self.assertNotIn(head_servo_node.ADDR_GOAL_CURRENT, written_2byte_addrs)
+        self.assertIn((head_servo_node.ADDR_MIN_POSITION_LIMIT, 0), written_4byte)
+        self.assertIn((head_servo_node.ADDR_MAX_POSITION_LIMIT, 4095), written_4byte)
+        self.assertIn((head_servo_node.ADDR_GOAL_POSITION, 2738), written_4byte)
+
+    def test_setup_motor_mode3_skips_eeprom_write_when_already_full_range(self):
+        """EEPROM の Position Limit が既に 0..4095 なら再書き込みしないことを確認する。"""
+        node = _make_bare_node(operating_mode=3)
+        node.packet_handler.read1ByteTxRx.return_value = (0, 0, 0)
+        node.packet_handler.read4ByteTxRx.side_effect = [
+            (0, 0, 0),     # ADDR_MIN_POSITION_LIMIT
+            (4095, 0, 0),  # ADDR_MAX_POSITION_LIMIT
+            (2048, 0, 0),  # ADDR_PRESENT_POSITION
+        ]
+        node.packet_handler.write1ByteTxRx.return_value = (0, 0)
+        node.packet_handler.write2ByteTxRx.return_value = (0, 0)
+        node.packet_handler.write4ByteTxRx.return_value = (0, 0)
+
+        self.assertTrue(node._setup_motor(2, 'tilt'))
+        written_4byte_addrs = [
+            call.args[2] for call in node.packet_handler.write4ByteTxRx.call_args_list
+        ]
+        self.assertNotIn(head_servo_node.ADDR_MIN_POSITION_LIMIT, written_4byte_addrs)
+        self.assertNotIn(head_servo_node.ADDR_MAX_POSITION_LIMIT, written_4byte_addrs)
 
     def test_setup_motor_writes_current_registers_in_mode5(self):
         """Mode 5 の _setup_motor が電流制限レジスタに書き込むことを確認する。"""
