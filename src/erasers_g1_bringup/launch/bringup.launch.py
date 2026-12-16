@@ -33,7 +33,12 @@ def generate_launch_description():
     erasers_g1_machida_navigation_pkg_share_dir = get_package_share_directory(
         'erasers_g1_machida_navigation')
     rosbridge_server_pkg_share_dir = get_package_share_directory('rosbridge_server')
-    default_voicevox_root = os.path.expanduser('~/colcon_ws/voicevox')
+    default_voicevox_onnxruntime_dir = os.environ.get(
+        'VOICEVOX_ONNXRUNTIME_DIR', '/opt/voicevox/onnxruntime')
+    default_voicevox_vvm_dir = os.environ.get(
+        'VOICEVOX_VVM_DIR', '/opt/voicevox/vvm')
+    default_voicevox_dict_dir = os.environ.get(
+        'VOICEVOX_DICT_DIR', '/opt/voicevox/dict')
     default_robot_model = os.path.join(
         erasers_g1_description_pkg_share_dir, 'urdf', 'erasers_g1.urdf.xacro')
     default_camera_params = os.path.join(pkg_share_dir, 'params', 'd455.yaml')
@@ -59,10 +64,10 @@ def generate_launch_description():
     default_ah_path = os.environ.get('AH_PATH', '/dev/ttyACM0').strip('\'"')
     default_dx_path = os.environ.get('DX_PATH', '/dev/ttyUSB0').strip('\'"')
     default_voicevox_onnxruntime_path = os.path.join(
-        default_voicevox_root, 'onnxruntime', 'lib', '')
-    default_voicevox_model_path = os.path.join(default_voicevox_root, 'vvm', '8.vvm')
+        default_voicevox_onnxruntime_dir, 'lib', '')
+    default_voicevox_model_path = os.path.join(default_voicevox_vvm_dir, '8.vvm')
     default_open_jtalk_dict_dir = os.path.join(
-        default_voicevox_root, 'dict', 'open_jtalk_dic_utf_8-1.11')
+        default_voicevox_dict_dir, 'open_jtalk_dic_utf_8-1.11')
 
     default_use_person_pose = os.environ.get('USE_PERSON_POSE', 'true').lower().strip('\'"')
     default_use_object_seg_pose = os.environ.get(
@@ -312,6 +317,9 @@ def generate_launch_description():
             'voicevox_onnxruntime_path': default_voicevox_onnxruntime_path,
             'voicevox_model_path': default_voicevox_model_path,
             'open_jtalk_dict_dir': default_open_jtalk_dict_dir,
+            'use_aplay': False,
+            'use_chunk': True,
+            'chunk_late': 0.2,
         }],
         output='screen',
         emulate_tty=True,

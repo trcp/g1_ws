@@ -22,7 +22,8 @@ from erasers_g1_interfaces.srv import ArmAction, AudioClient, PosePolicy, RobotP
 from geometry_msgs.msg import Twist
 import pytest
 import rclpy
-from rclpy.action import ActionClient
+from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
+from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from sensor_msgs.msg import JointState
@@ -498,25 +499,45 @@ def test_samples_and_tasks_import(path):
         raise
 
 
-def test_voicevox_tts_default_speaker_and_completion(vui):
-    from erasers_g1_api.tts import VoicevoxTTS
-    from voicevox_ros2_msgs.srv import Speaking
-
+def _make_pcm_wav_bytes(sample_rate=16000, frames=1600):
     wav = io.BytesIO()
     with wave.open(wav, 'wb') as output:
         output.setnchannels(1)
         output.setsampwidth(2)
-        output.setframerate(16000)
-        output.writeframes(b'\0\0' * 1600)
+        output.setframerate(sample_rate)
+        output.writeframes(b'\x01\x00' * frames)
+    return wav.getvalue()
+
+
+def test_voicevox_tts_default_speaker_and_completion(vui):
+    from erasers_g1_api.tts import VoicevoxTTS
+    from voicevox_ros2_msgs.action import Speaking
+
+    wav_bytes = _make_pcm_wav_bytes(sample_rate=16000, frames=1600)
     requests = []
 
-    def synthesize(request, response):
-        requests.append((request.text, request.speaker_id))
-        response.success = True
-        response.wav_data = list(wav.getvalue())
-        return response
+    def execute_cb(goal_handle):
+        req = goal_handle.request
+        requests.append((req.text, req.speaker_id))
+        feedback = Speaking.Feedback()
+        feedback.status = Speaking.Feedback.SUCCESSFULY
+        feedback.message = 'Speech synthesis succeeded'
+        goal_handle.publish_feedback(feedback)
+        goal_handle.succeed()
+        result = Speaking.Result()
+        result.success = True
+        result.wav_data = list(wav_bytes)
+        return result
 
-    service = vui.node.create_service(Speaking, '/speak', synthesize)
+    server = ActionServer(
+        vui.node,
+        Speaking,
+        '/speak',
+        execute_cb,
+        callback_group=ReentrantCallbackGroup(),
+        goal_callback=lambda _: GoalResponse.ACCEPT,
+        cancel_callback=lambda _: CancelResponse.ACCEPT,
+    )
 
     def play(api):
         if api == 1003:
@@ -527,56 +548,88 @@ def test_voicevox_tts_default_speaker_and_completion(vui):
     try:
         tts = VoicevoxTTS(vui.node, timeout_sec=3)
         assert tts.say('既定話者の検証')
-        assert requests == [('既定話者の検証', 26)]
+        assert requests == [('既定話者の検証', 24)]
         assert any(api == 1003 for _, api, _, _ in vui.requests)
+        assert tts.last_feedback_status == Speaking.Feedback.SUCCESSFULY
         assert vui.node.executor is vui.executor
     finally:
-        vui.node.destroy_service(service)
+        server.destroy()
 
 
 @pytest.mark.parametrize('success', [False, True])
 def test_voicevox_tts_invalid_synthesis_never_plays(vui, success):
     from erasers_g1_api.tts import VoicevoxTTS
-    from voicevox_ros2_msgs.srv import Speaking
+    from voicevox_ros2_msgs.action import Speaking
 
-    def synthesize(request, response):
+    def execute_cb(goal_handle):
         # 失敗応答と、不正な空 WAV の成功応答をともに拒否する。
-        response.success = success
-        response.wav_data = []
-        return response
+        result = Speaking.Result()
+        result.success = success
+        result.wav_data = []
+        if success:
+            goal_handle.succeed()
+        else:
+            goal_handle.abort()
+        return result
 
-    service = vui.node.create_service(Speaking, '/speak', synthesize)
+    server = ActionServer(
+        vui.node,
+        Speaking,
+        '/speak',
+        execute_cb,
+        callback_group=ReentrantCallbackGroup(),
+        goal_callback=lambda _: GoalResponse.ACCEPT,
+        cancel_callback=lambda _: CancelResponse.ACCEPT,
+    )
     try:
         before = len(vui.requests)
         tts = VoicevoxTTS(vui.node, timeout_sec=3)
         assert not tts.say('再生してはいけない合成結果')
         assert len(vui.requests) == before
     finally:
-        vui.node.destroy_service(service)
+        server.destroy()
 
 
 def test_tts_standalone_node_after_spin_once(vui):
     from erasers_g1_api.tts import VuiTTS as NativeTTS, VoicevoxTTS
-    from voicevox_ros2_msgs.srv import Speaking
+    from voicevox_ros2_msgs.action import Speaking
 
-    wav = io.BytesIO()
-    with wave.open(wav, 'wb') as output:
-        output.setnchannels(1)
-        output.setsampwidth(2)
-        output.setframerate(16000)
-        output.writeframes(b'\0\0' * 1600)
+    wav_bytes = _make_pcm_wav_bytes(sample_rate=24000, frames=4800)
+    header, pcm = wav_bytes[:44], wav_bytes[44:]
 
-    def synthesize(request, response):
-        response.success = True
-        response.wav_data = list(wav.getvalue())
-        return response
+    def execute_cb(goal_handle):
+        feedback = Speaking.Feedback()
+        feedback.status = Speaking.Feedback.GENERATING
+        feedback.message = 'Synthesizing audio (header)'
+        feedback.wav_chunk = list(header)
+        goal_handle.publish_feedback(feedback)
+
+        feedback_pcm = Speaking.Feedback()
+        feedback_pcm.status = Speaking.Feedback.GENERATING
+        feedback_pcm.message = 'Synthesizing audio (chunk 1)'
+        feedback_pcm.wav_chunk = list(pcm)
+        goal_handle.publish_feedback(feedback_pcm)
+
+        goal_handle.succeed()
+        result = Speaking.Result()
+        result.success = True
+        result.wav_data = list(wav_bytes)
+        return result
 
     def play(api):
         if api in (1001, 1003):
             vui.play_state(1)
             vui.later(0.15, lambda: vui.play_state(0))
 
-    service = vui.node.create_service(Speaking, '/speak', synthesize)
+    server = ActionServer(
+        vui.node,
+        Speaking,
+        '/speak',
+        execute_cb,
+        callback_group=ReentrantCallbackGroup(),
+        goal_callback=lambda _: GoalResponse.ACCEPT,
+        cancel_callback=lambda _: CancelResponse.ACCEPT,
+    )
     vui.voice_hook = play
     standalone = rclpy.create_node('standalone_tts_verifier')
     try:
@@ -584,12 +637,179 @@ def test_tts_standalone_node_after_spin_once(vui):
         rclpy.spin_once(standalone, timeout_sec=0)
         assert standalone not in standalone.executor.get_nodes()
         native = NativeTTS(standalone, timeout_sec=3)
-        japanese = VoicevoxTTS(standalone, timeout_sec=3)
+        japanese = VoicevoxTTS(
+            standalone,
+            timeout_sec=3,
+            playback_completion_quiet_sec=0.1,
+        )
         assert native.say('単独ノードの待機確認')
         assert japanese.say('連続する発話の待機確認')
     finally:
         standalone.destroy_node()
-        vui.node.destroy_service(service)
+        server.destroy()
+
+
+def test_voicevox_tts_streaming_chunks_before_synthesis_completes(vui):
+    """合成完了前に第 1 チャンクが 16kHz PCM としてロボットへ逐次送信されることを検証する。"""
+    from erasers_g1_api.tts import VoicevoxTTS
+    from voicevox_ros2_msgs.action import Speaking
+
+    # 24kHz / 1ch / 16bit の 0.6s 分 (14400 frames = 0.3s x 2チャンク)
+    wav_bytes = _make_pcm_wav_bytes(sample_rate=24000, frames=14400)
+    header = wav_bytes[:44]
+    pcm_all = wav_bytes[44:]
+    chunk1 = pcm_all[:14400]
+    chunk2 = pcm_all[14400:]
+
+    goal_records = []
+    streamed_before_complete = []
+
+    def execute_cb(goal_handle):
+        req = goal_handle.request
+        goal_records.append((
+            req.text,
+            req.speaker_id,
+            req.enable_interrogative_upspeak,
+            round(req.pitch_scale, 3),
+            round(req.intonation_scale, 3),
+            round(req.speed_scale, 3),
+            round(req.volume_scale, 3),
+        ))
+
+        for msg, data in (
+            ('Synthesizing audio (header)', header),
+            ('Synthesizing audio (chunk 1)', chunk1),
+        ):
+            fb = Speaking.Feedback()
+            fb.status = Speaking.Feedback.GENERATING
+            fb.message = msg
+            fb.wav_chunk = list(data)
+            goal_handle.publish_feedback(fb)
+
+        # 第 2 チャンク生成前に第 1 チャンク分の START_PLAY (1003) が到達していることを確認。
+        wait_for(lambda: any(api == 1003 for _, api, _, _ in vui.requests), timeout=3.0)
+        streamed_before_complete.append(
+            sum(1 for _, api, _, _ in vui.requests if api == 1003)
+        )
+
+        fb2 = Speaking.Feedback()
+        fb2.status = Speaking.Feedback.GENERATING
+        fb2.message = 'Synthesizing audio (chunk 2)'
+        fb2.wav_chunk = list(chunk2)
+        goal_handle.publish_feedback(fb2)
+
+        goal_handle.succeed()
+        res = Speaking.Result()
+        res.success = True
+        res.wav_data = list(wav_bytes)
+        return res
+
+    def play(api):
+        if api == 1003:
+            vui.play_state(1)
+            vui.later(0.65, lambda: vui.play_state(0))
+
+    server = ActionServer(
+        vui.node,
+        Speaking,
+        '/speak',
+        execute_cb,
+        callback_group=ReentrantCallbackGroup(),
+        goal_callback=lambda _: GoalResponse.ACCEPT,
+        cancel_callback=lambda _: CancelResponse.ACCEPT,
+    )
+    vui.voice_hook = play
+    try:
+        feedback_statuses = []
+        tts = VoicevoxTTS(
+            vui.node,
+            timeout_sec=5,
+            playback_completion_quiet_sec=0.1,
+        )
+        assert tts.say(
+            '逐次ストリーミングの検証',
+            pitch_scale=0.1,
+            speed_scale=0.2,
+            feedback_callback=lambda fb: feedback_statuses.append(fb.status),
+        )
+        assert goal_records == [
+            ('逐次ストリーミングの検証', 24, True, 0.1, 0.0, 0.2, 0.0)
+        ]
+        assert streamed_before_complete and streamed_before_complete[0] >= 1
+        assert Speaking.Feedback.GENERATING in feedback_statuses
+
+        start_requests = [r for _, api, r, _ in vui.requests if api == 1003]
+        stop_requests = [r for _, api, r, _ in vui.requests if api == 1004]
+        assert len(start_requests) >= 1
+        assert len(stop_requests) == 1
+        stream_ids = {json.loads(r.parameter)['stream_id'] for r in start_requests}
+        assert len(stream_ids) == 1
+        assert json.loads(stop_requests[0].parameter)['app_name'] in stream_ids
+        # 24kHz 14400 frames -> 16kHz 約9600 frames (19200 bytes)
+        total_pcm_bytes = sum(len(r.binary) for r in start_requests)
+        assert 19000 <= total_pcm_bytes <= 19250
+    finally:
+        server.destroy()
+
+
+def test_voicevox_tts_cancel_aborts_action_and_stops_stream(vui):
+    """VoicevoxTTS.cancel() で合成 Action キャンセルと STOP_PLAY (1004) が送られる。"""
+    from erasers_g1_api.tts import VoicevoxTTS
+    from voicevox_ros2_msgs.action import Speaking
+
+    wav_bytes = _make_pcm_wav_bytes(sample_rate=24000, frames=7200)
+    header, chunk1 = wav_bytes[:44], wav_bytes[44:]
+    chunk_sent = threading.Event()
+    canceled_on_server = threading.Event()
+
+    def execute_cb(goal_handle):
+        for msg, data in (
+            ('Synthesizing audio (header)', header),
+            ('Synthesizing audio (chunk 1)', chunk1),
+        ):
+            fb = Speaking.Feedback()
+            fb.status = Speaking.Feedback.GENERATING
+            fb.message = msg
+            fb.wav_chunk = list(data)
+            goal_handle.publish_feedback(fb)
+        chunk_sent.set()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if goal_handle.is_cancel_requested:
+                canceled_on_server.set()
+                goal_handle.canceled()
+                res = Speaking.Result()
+                res.success = False
+                return res
+            time.sleep(0.02)
+        goal_handle.abort()
+        return Speaking.Result()
+
+    server = ActionServer(
+        vui.node,
+        Speaking,
+        '/speak',
+        execute_cb,
+        callback_group=ReentrantCallbackGroup(),
+        goal_callback=lambda _: GoalResponse.ACCEPT,
+        cancel_callback=lambda _: CancelResponse.ACCEPT,
+    )
+    try:
+        tts = VoicevoxTTS(vui.node, timeout_sec=5)
+        result_holder = []
+        worker = threading.Thread(
+            target=lambda: result_holder.append(tts.say('キャンセル確認の長い発話')),
+        )
+        worker.start()
+        assert chunk_sent.wait(timeout=3.0)
+        wait_for(lambda: any(api == 1003 for _, api, _, _ in vui.requests), timeout=3.0)
+        assert tts.cancel()
+        worker.join(timeout=5.0)
+        assert result_holder == [False]
+        assert canceled_on_server.is_set()
+        wait_for(lambda: any(api == 1004 for _, api, _, _ in vui.requests), timeout=3.0)
+    finally:
+        server.destroy()
 
 @pytest.mark.parametrize('action_type,api_id', [(VuiTTS, 1001), (VuiAudio, 1003)])
 def test_voice_waits_for_both_ros_topic_endpoints(runtime, action_type, api_id):

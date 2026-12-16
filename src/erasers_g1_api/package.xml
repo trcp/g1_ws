@@ -22,6 +22,7 @@
   <depend>smach_ros</depend>
   <depend>amazing_hand_interfaces</depend>
   <depend>erasers_g1_interfaces</depend>
+  <depend>unitree_api</depend>
   <depend>erasers_g1_description</depend>
   <depend>nav_msgs</depend>
   <depend>ament_index_python</depend>
