@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import math
+import os
 import time
 
 import rclpy
@@ -45,6 +46,8 @@ PULSE_PER_REV = 4096
 RAD_PER_PULSE = 2.0 * math.pi / PULSE_PER_REV
 # XL330 Profile Velocity unit: 0.229 rev/min = 0.229 * 2*pi / 60 rad/s
 RAD_PER_SEC_PER_VEL_UNIT = 0.229 * 2.0 * math.pi / 60.0
+MIN_POSITION_PULSE = 0
+MAX_POSITION_PULSE = PULSE_PER_REV - 1
 MIN_EXTENDED_PULSE = -1048575
 MAX_EXTENDED_PULSE = 1048575
 RECONNECT_PERIOD_SEC = 1.0
@@ -63,6 +66,10 @@ class HeadServoNode(Node):
         self.declare_parameter('pan_id', 1)
         self.declare_parameter('tilt_id', 2)
         self.declare_parameter('publish_rate', 10.0)
+        self.declare_parameter(
+            'operating_mode', OPERATING_MODE_CURRENT_BASED_POSITION)
+        self.declare_parameter('calibration_mode', 'auto')
+        self.declare_parameter('calibration_file', '')
         self.declare_parameter('normal_current_limit_mA', 600)
         self.declare_parameter('pan_current_limit_mA', 950)
         self.declare_parameter('tilt_current_limit_mA', 700)
@@ -98,6 +105,12 @@ class HeadServoNode(Node):
         self.pan_id = int(self.get_parameter('pan_id').value)
         self.tilt_id = int(self.get_parameter('tilt_id').value)
         publish_rate = float(self.get_parameter('publish_rate').value)
+        self.operating_mode = self._normalize_operating_mode(
+            int(self.get_parameter('operating_mode').value))
+        self.calibration_mode = self._normalize_calibration_mode(
+            str(self.get_parameter('calibration_mode').value))
+        self.calibration_file = str(
+            self.get_parameter('calibration_file').value).strip()
         self.normal_current_limit_mA = max(
             100, int(self.get_parameter('normal_current_limit_mA').value))
         self.pan_current_limit_mA = max(
@@ -110,7 +123,10 @@ class HeadServoNode(Node):
         self.tilt_p_gain = max(0, int(self.get_parameter('tilt_p_gain').value))
         self.tilt_i_gain = max(0, int(self.get_parameter('tilt_i_gain').value))
         self.tilt_d_gain = max(0, int(self.get_parameter('tilt_d_gain').value))
-        self.auto_calibrate = bool(self.get_parameter('auto_calibrate').value)
+        self.auto_calibrate = (
+            bool(self.get_parameter('auto_calibrate').value)
+            and self.calibration_mode == 'auto'
+        )
         self.calib_velocity = max(10, int(self.get_parameter('calib_velocity').value))
         self.calib_step_pulse = max(1, int(self.get_parameter('calib_step_pulse').value))
         self.calib_current_limit_mA = max(50, int(self.get_parameter('calib_current_limit_mA').value))
@@ -134,6 +150,9 @@ class HeadServoNode(Node):
             0, int(self.get_parameter('profile_velocity').value))
         self.move_profile_velocity = max(
             10, int(self.get_parameter('move_profile_velocity').value))
+
+        if self.calibration_file:
+            self._load_calibration_file(self.calibration_file)
 
         if publish_rate <= 0.0:
             self.get_logger().warn(
@@ -175,14 +194,26 @@ class HeadServoNode(Node):
             Trigger, '/calibrate_head_pan', self._calibrate_head_pan_service_callback)
         self.create_service(
             Trigger, '/calibrate_head_tilt', self._calibrate_head_tilt_service_callback)
+        self.create_service(
+            Trigger, '/calibrate_head_manual', self._calibrate_head_manual_service_callback)
 
         self.get_logger().info(
             'head_servo_node configured: '
             f'dx_path={self.dx_path}, baudrate={self.baudrate}, '
-            f'pan_id={self.pan_id}, tilt_id={self.tilt_id}')
+            f'pan_id={self.pan_id}, tilt_id={self.tilt_id}, '
+            f'operating_mode={self.operating_mode}, '
+            f'calibration_mode={self.calibration_mode}, '
+            f'pan_zero={self.pan_zero}, tilt_zero={self.tilt_zero}')
         self._connect(force=True)
         if self.is_connected and self.auto_calibrate:
-            self._run_auto_calibration()
+            if self._is_current_based_mode():
+                self._run_auto_calibration()
+            else:
+                self.get_logger().warn(
+                    'Auto calibration requires operating_mode=5 '
+                    '(Current-based Position Control). Skipping auto calibration '
+                    'and using manual zero offsets '
+                    f'(pan_zero={self.pan_zero}, tilt_zero={self.tilt_zero}).')
 
         # キャリブレーション完了後にタイマーを開始 (パケット競合防止)
         self.create_timer(1.0 / publish_rate, self._timer_callback)
@@ -195,6 +226,93 @@ class HeadServoNode(Node):
                 f'using {normalized} instead of {value}')
             return normalized
         return value
+
+    def _normalize_operating_mode(self, value: int) -> int:
+        if value not in (
+            OPERATING_MODE_POSITION,
+            OPERATING_MODE_CURRENT_BASED_POSITION,
+        ):
+            self.get_logger().warn(
+                f'operating_mode must be 3 or 5; '
+                f'using {OPERATING_MODE_CURRENT_BASED_POSITION} instead of {value}')
+            return OPERATING_MODE_CURRENT_BASED_POSITION
+        return value
+
+    def _normalize_calibration_mode(self, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in ('auto', 'manual'):
+            self.get_logger().warn(
+                f"calibration_mode must be 'auto' or 'manual'; "
+                f"using 'auto' instead of {value!r}")
+            return 'auto'
+        return normalized
+
+    def _is_current_based_mode(self) -> bool:
+        return self.operating_mode == OPERATING_MODE_CURRENT_BASED_POSITION
+
+    def _clamp_pulse(self, pulse: int) -> int:
+        if self._is_current_based_mode():
+            low, high = MIN_EXTENDED_PULSE, MAX_EXTENDED_PULSE
+        else:
+            low, high = MIN_POSITION_PULSE, MAX_POSITION_PULSE
+        clamped = max(low, min(high, int(pulse)))
+        if clamped != int(pulse):
+            self.get_logger().warn(
+                f'Pulse {pulse} clipped to [{low}, {high}] for '
+                f'operating_mode={self.operating_mode}: {clamped}')
+        return clamped
+
+    def _load_calibration_file(self, path: str) -> bool:
+        resolved = os.path.realpath(os.path.expanduser(path))
+        if not os.path.isfile(resolved):
+            self.get_logger().warn(
+                f'calibration_file not found: {resolved}; '
+                f'using parameter values pan_zero={self.pan_zero}, '
+                f'tilt_zero={self.tilt_zero}')
+            return False
+        loaded = {}
+        try:
+            with open(resolved, 'r', encoding='utf-8') as f:
+                for raw_line in f:
+                    line = raw_line.strip()
+                    if not line or line.startswith('#') or '=' not in line:
+                        continue
+                    key, val = (part.strip() for part in line.split('=', 1))
+                    if key in ('pan_zero', 'tilt_zero'):
+                        loaded[key] = int(val)
+        except Exception as exc:
+            self.get_logger().warn(
+                f'Failed to load calibration_file {resolved}: {exc}; '
+                f'using parameter values pan_zero={self.pan_zero}, '
+                f'tilt_zero={self.tilt_zero}')
+            return False
+
+        if 'pan_zero' in loaded:
+            self.pan_zero = loaded['pan_zero']
+        if 'tilt_zero' in loaded:
+            self.tilt_zero = loaded['tilt_zero']
+        self.get_logger().info(
+            f'Loaded calibration_file {resolved}: '
+            f'pan_zero={self.pan_zero}, tilt_zero={self.tilt_zero}')
+        return True
+
+    def _save_calibration_file(self, path: str) -> bool:
+        resolved = os.path.abspath(os.path.expanduser(path))
+        try:
+            parent = os.path.dirname(resolved)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(resolved, 'w', encoding='utf-8') as f:
+                f.write(f'pan_zero={int(self.pan_zero)}\n')
+                f.write(f'tilt_zero={int(self.tilt_zero)}\n')
+            self.get_logger().info(
+                f'Saved manual calibration to {resolved}: '
+                f'pan_zero={self.pan_zero}, tilt_zero={self.tilt_zero}')
+            return True
+        except Exception as exc:
+            self.get_logger().error(
+                f'Failed to save calibration_file {resolved}: {exc}')
+            return False
 
     def _connect(self, force: bool = False) -> bool:
         if self.is_connected:
@@ -298,16 +416,19 @@ class HeadServoNode(Node):
             self._write1(
                 dxl_id, ADDR_TORQUE_ENABLE, TORQUE_ON, f'{label} re-enable torque')
 
-        expected_cur = self._get_normal_current_limit(dxl_id)
-        goal_cur, res_cur, _ = self.packet_handler.read2ByteTxRx(
-            self.port_handler, dxl_id, ADDR_GOAL_CURRENT)
-        if res_cur == COMM_SUCCESS and goal_cur < expected_cur - 10:
-            self.get_logger().warn(
-                f'[{label}] Goal current ({goal_cur} mA) is below normal limit '
-                f'({expected_cur} mA) on ID={dxl_id}. Restoring goal current and PID gains...')
-            self._write2(
-                dxl_id, ADDR_GOAL_CURRENT, expected_cur, f'{label} restore goal current')
-            self._apply_pid_gains(dxl_id, label, use_calib_defaults=False)
+        if self._is_current_based_mode():
+            expected_cur = self._get_normal_current_limit(dxl_id)
+            goal_cur, res_cur, _ = self.packet_handler.read2ByteTxRx(
+                self.port_handler, dxl_id, ADDR_GOAL_CURRENT)
+            if res_cur == COMM_SUCCESS and goal_cur < expected_cur - 10:
+                self.get_logger().warn(
+                    f'[{label}] Goal current ({goal_cur} mA) is below normal limit '
+                    f'({expected_cur} mA) on ID={dxl_id}. '
+                    'Restoring goal current and PID gains...')
+                self._write2(
+                    dxl_id, ADDR_GOAL_CURRENT, expected_cur,
+                    f'{label} restore goal current')
+                self._apply_pid_gains(dxl_id, label, use_calib_defaults=False)
         return True
 
     def _setup_motor(self, dxl_id: int, label: str) -> bool:
@@ -322,31 +443,31 @@ class HeadServoNode(Node):
             return False
         time.sleep(0.02)
 
-        # Operating Mode 5: Current-based Position Control Mode
-        # 位置制御を行いながら RAM の Goal Current (102) でリアルタイムに電流(トルク)上限を制御可能
+        # Operating Mode 3 (Position) または Mode 5 (Current-based Position) を設定
         if not self._write1(
-            dxl_id, ADDR_OPERATING_MODE, OPERATING_MODE_CURRENT_BASED_POSITION,
-            f'{label} current-based position mode'
+            dxl_id, ADDR_OPERATING_MODE, self.operating_mode,
+            f'{label} operating mode {self.operating_mode}'
         ):
             return False
         time.sleep(0.02)
 
-        # EEPROM のハードウェア電流上限は 1200mA に設定 (以降は TORQUE_OFF 不要で ADDR_GOAL_CURRENT にて制御)
-        target_cur_limit = self._get_normal_current_limit(dxl_id)
-        eeprom_cur_limit = max(1200, target_cur_limit)
-        if not self._write2(
-            dxl_id, ADDR_CURRENT_LIMIT, eeprom_cur_limit,
-            f'{label} max current limit'
-        ):
-            return False
-        time.sleep(0.02)
+        if self._is_current_based_mode():
+            # EEPROM のハードウェア電流上限は 1200mA に設定 (以降は TORQUE_OFF 不要で ADDR_GOAL_CURRENT にて制御)
+            target_cur_limit = self._get_normal_current_limit(dxl_id)
+            eeprom_cur_limit = max(1200, target_cur_limit)
+            if not self._write2(
+                dxl_id, ADDR_CURRENT_LIMIT, eeprom_cur_limit,
+                f'{label} max current limit'
+            ):
+                return False
+            time.sleep(0.02)
 
-        if not self._write2(
-            dxl_id, ADDR_GOAL_CURRENT, target_cur_limit,
-            f'{label} goal current'
-        ):
-            return False
-        time.sleep(0.01)
+            if not self._write2(
+                dxl_id, ADDR_GOAL_CURRENT, target_cur_limit,
+                f'{label} goal current'
+            ):
+                return False
+            time.sleep(0.01)
 
         if not self._apply_pid_gains(dxl_id, label, use_calib_defaults=False):
             return False
@@ -500,8 +621,7 @@ class HeadServoNode(Node):
 
             while (time.monotonic() - start_time) < self.calib_timeout_sec:
                 current_target += search_direction * step_pulse
-                current_target = max(
-                    MIN_EXTENDED_PULSE, min(MAX_EXTENDED_PULSE, current_target))
+                current_target = self._clamp_pulse(current_target)
                 self._write4(
                     dxl_id, ADDR_GOAL_POSITION, current_target,
                     f'{axis_name} step target')
@@ -553,8 +673,7 @@ class HeadServoNode(Node):
 
             # 2. 安全マージン後退 (ストッパーへの押し付け解除)
             backoff_target = zero_pulse - (search_direction * self.calib_backoff_pulse)
-            backoff_target = max(
-                MIN_EXTENDED_PULSE, min(MAX_EXTENDED_PULSE, backoff_target))
+            backoff_target = self._clamp_pulse(backoff_target)
             self._write4(
                 dxl_id, ADDR_GOAL_POSITION, backoff_target,
                 f'{axis_name} backoff')
@@ -583,6 +702,11 @@ class HeadServoNode(Node):
         calibrate_pan: bool = True,
         calibrate_tilt: bool = True,
     ) -> bool:
+        if not self._is_current_based_mode():
+            self.get_logger().error(
+                'Cannot run auto calibration: operating_mode must be 5 '
+                '(Current-based Position Control)')
+            return False
         if not self._connect():
             self.get_logger().error('Cannot run calibration: Dynamixel not connected')
             return False
@@ -671,6 +795,46 @@ class HeadServoNode(Node):
         )
         return response
 
+    def _run_manual_calibration(self) -> tuple[bool, str]:
+        if not self._connect():
+            msg = 'Cannot run manual calibration: Dynamixel not connected'
+            self.get_logger().error(msg)
+            return False, msg
+
+        self.is_calibrating = True
+        try:
+            pan_pulse = self._read_position(self.pan_id)
+            tilt_pulse = self._read_position(self.tilt_id)
+            if pan_pulse is None or tilt_pulse is None:
+                msg = 'Failed to read current encoder pulses for manual calibration.'
+                self.get_logger().error(msg)
+                return False, msg
+
+            self.pan_zero = pan_pulse
+            self.tilt_zero = tilt_pulse
+            saved_detail = ''
+            if self.calibration_file:
+                saved = self._save_calibration_file(self.calibration_file)
+                saved_detail = (
+                    f', saved={self.calibration_file}'
+                    if saved else f', save_failed={self.calibration_file}'
+                )
+            msg = (
+                f'Manual calibration succeeded: '
+                f'pan_zero={self.pan_zero}, tilt_zero={self.tilt_zero}{saved_detail}'
+            )
+            self.get_logger().info(msg)
+            return True, msg
+        finally:
+            self.is_calibrating = False
+            self._publish_joint_states_now()
+
+    def _calibrate_head_manual_service_callback(self, request, response):
+        ok, msg = self._run_manual_calibration()
+        response.success = ok
+        response.message = msg
+        return response
+
     def _read_position_unchecked(self, dxl_id: int, label: str):
         value, result, error = self.packet_handler.read4ByteTxRx(
             self.port_handler, dxl_id, ADDR_PRESENT_POSITION)
@@ -695,8 +859,7 @@ class HeadServoNode(Node):
         if not self._connect():
             return False
 
-        goal_pulse = max(
-            MIN_EXTENDED_PULSE, min(MAX_EXTENDED_PULSE, int(goal_pulse)))
+        goal_pulse = self._clamp_pulse(int(goal_pulse))
         if not self._write4(
             dxl_id, ADDR_GOAL_POSITION, goal_pulse,
             f'write goal position id={dxl_id}'

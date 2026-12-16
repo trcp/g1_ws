@@ -12,6 +12,11 @@ head_servo_node:
     # 通信設定
     publish_rate: 10.0
 
+    # Dynamixel Operating Mode
+    # 3: Position Control Mode (0 - 4095 pulse, 電流制限なし)
+    # 5: Current-based Position Control Mode (拡張位置制御, 電流制限あり)
+    operating_mode: 5
+
     # 通常駆動時の電流上限 [mA] (Operating Mode 5: Current-based Position Control)
     normal_current_limit_mA: 600
     pan_current_limit_mA: 950
@@ -24,6 +29,10 @@ head_servo_node:
     tilt_p_gain: 600
     tilt_i_gain: 50
     tilt_d_gain: 300
+
+    # キャリブレーション方式 ("auto": Mode 5 自動コリジョン検知 / "manual": 手動キャリブレーション)
+    calibration_mode: "auto"
+    calibration_file: ""              # 手動キャリブレーション結果 (calibration.txt) のパス。空の場合は下記の pan_zero / tilt_zero を使用
 
     # 自動キャリブレーション設定 (Mode 5 電流制限コリジョン検知)
     auto_calibrate: true

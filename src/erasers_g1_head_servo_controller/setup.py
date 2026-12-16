@@ -25,7 +25,8 @@ setup(
     },
     entry_points={
         'console_scripts': [
-            'head_servo_node = erasers_g1_head_servo_controller.head_servo_node:main'
+            'head_servo_node = erasers_g1_head_servo_controller.head_servo_node:main',
+            'calibrate_head_manual = erasers_g1_head_servo_controller.calibration:main',
         ],
     },
 )
