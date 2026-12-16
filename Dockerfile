@@ -30,7 +30,7 @@ FROM gai313/ubuntu:${OS}.${TARGETARCH} AS base_build
 # ==================
 # g1 base image
 # ==================
-FROM gai313/jetson:l4t-${L4T_VERSION}.soc-${JETSON_SOC}-devel AS g1_base_nvidia_is_true
+FROM gai313/jetson:l4t-${L4T_VERSION}.soc-${JETSON_SOC}-runtime-pytorch AS g1_base_nvidia_is_true
 
 # =====================
 # katana base image

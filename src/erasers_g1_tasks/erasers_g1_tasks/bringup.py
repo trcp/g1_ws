@@ -57,6 +57,7 @@ def main():
     robot_control.robot_service_interface_setting('dex3_service_l', False)
     robot_control.robot_service_interface_setting('dex3_service_r', False)
     robot_control.robot_service_interface_setting('unitree_slam', False)
+    robot_control.robot_service_interface_setting('ai_sport', True)
     robot_control.robot_service_interface_setting('lidar_driver', True)
 
     # 頭部センサーの状態を確認
