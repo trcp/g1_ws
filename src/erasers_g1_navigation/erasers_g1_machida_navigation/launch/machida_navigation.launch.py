@@ -644,7 +644,7 @@ def generate_launch_description():
     declare_local_width = DeclareLaunchArgument("local_width", default_value="4.0")
     declare_local_height = DeclareLaunchArgument("local_height", default_value="4.0")
     declare_min_obstacle_height = DeclareLaunchArgument(
-        "min_obstacle_height", default_value="0.1"
+        "min_obstacle_height", default_value="0.3"
     )
     declare_max_obstacle_height = DeclareLaunchArgument(
         "max_obstacle_height", default_value="2.0"
@@ -658,7 +658,7 @@ def generate_launch_description():
         description="RealSense PointCloud2 topic for local costmap. Empty to disable.",
     )
     declare_realsense_min_obstacle_height = DeclareLaunchArgument(
-        "realsense_min_obstacle_height", default_value="0.15"
+        "realsense_min_obstacle_height", default_value="0.30"
     )
     declare_realsense_max_obstacle_height = DeclareLaunchArgument(
         "realsense_max_obstacle_height", default_value="2.0"
