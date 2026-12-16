@@ -13,7 +13,7 @@ ARG GPU_ARCHTECTURE=86
 # Onnxruntime Arguments
 ARG ONNXRUNTIME_VERSION=1.22.1
 # Voicevox Arguments
-ARG VOICEVOX_VERSION=0.17.0
+ARG VOICEVOX_VERSION=0.17.1
 ARG VOICEVOX_ONNXRUNTIME_VERSION=1.23.2
 ARG OPEN_JTALK_VERSION=1.11.1
 ARG OPEN_JTALK_DICT_VERSION=1.11
@@ -275,6 +275,7 @@ ARG VOICEVOX_VERSION
 # install build dependencies
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
+        ca-certificates \
         curl \
         git &&\
     rm -rf /var/lib/apt/lists/*
@@ -322,7 +323,8 @@ RUN set -eux; \
         --retry 5 \
         --retry-delay 3 \
         --retry-all-errors \
-        "${VVM_BASE_URL}/README.txt"
+        "${VVM_BASE_URL}/README.txt" \
+        --output "/vvm/README.txt"
 RUN set -eux; \
     for ID in $(seq 0 21); do \
         FILE="/vvm/${ID}.vvm"; \
@@ -616,15 +618,15 @@ RUN . /opt/ros/${ROS}/setup.bash &&\
         --skip-keys unitree_sdk2 \
         --skip-keys unitree_ros2 &&\
     rm -rf /var/lib/apt/lists/*
-# install Python requirements
-USER $USERNAME
-RUN mkdir -p voicevox/vvm voicevox/onnxruntime voicevox/dict
+# Copy VOICEVOX wheel, VVM models, ONNX Runtime, and Open JTalk dictionary
+USER root
+COPY --from=voicevox_wheel_build      /voicevox_core/target/wheels/*.whl /tmp/voicevox/
+COPY --from=voicevox_vvm_download     /vvm/                              /opt/voicevox/vvm/
+COPY --from=voicevox_onnxruntime      /onnxruntime/                      /opt/voicevox/onnxruntime/
+COPY --from=voicevox_onnxruntime      /dict/                             /opt/voicevox/dict/
 # COPY materials
+USER $USERNAME
 COPY ./requirements.txt               ./requirements.txt
-COPY --from=voicevox_wheel_build      /voicevox_core/target/wheels/*.whl ./voicevox
-COPY --from=voicevox_vvm_download     /vvm/ ./voicevox/vvm/
-COPY --from=voicevox_onnxruntime      /onnxruntime/ ./voicevox/onnxruntime/
-COPY --from=voicevox_onnxruntime      /dict/ ./voicevox/dict/
 COPY --from=ctranslate2               /usr/local/lib/libctranslate2* /usr/local/lib/
 COPY --from=ctranslate2               /usr/local/include/ctranslate2/ /usr/local/include/ctranslate2/
 COPY --from=ctranslate2               /CTranslate2/python /tmp/ctranslate2/python
@@ -640,17 +642,29 @@ COPY --from=onnxruntime               /tmp/onnxruntime/build /tmp/onnxruntime
 COPY --from=glim /usr/local/lib/ /usr/local/lib/
 COPY --from=glim /usr/local/include/ /usr/local/include/
 COPY --from=glim /usr/local/share/glim /usr/local/share/glim
-# Install onnxruntime & update ldconfig
+# Register VOICEVOX ONNX Runtime shared libraries, install voicevox_core wheel, and update ldconfig
 USER root
-RUN ldconfig
+RUN chmod -R a+rX /opt/voicevox && \
+    echo "/opt/voicevox/onnxruntime/lib" > /etc/ld.so.conf.d/voicevox.conf && \
+    ldconfig && \
+    pip3 install --no-cache-dir /tmp/voicevox/*.whl && \
+    rm -rf /tmp/voicevox && \
+    for rc in /etc/skel/.bashrc /home/${USERNAME}/.bashrc; do \
+        [ -f "$rc" ] || continue; \
+        sed -i 's|^\. ~/ros2_ws/install/setup\.bash$|[ -f ~/colcon_ws/install/setup.bash ] \&\& . ~/colcon_ws/install/setup.bash|' "$rc"; \
+        sed -i 's|^\. ~/colcon_ws/install/setup\.bash$|[ -f ~/colcon_ws/install/setup.bash ] \&\& . ~/colcon_ws/install/setup.bash|' "$rc"; \
+        grep -qF '~/colcon_ws/install/setup.bash' "$rc" || echo '[ -f ~/colcon_ws/install/setup.bash ] && . ~/colcon_ws/install/setup.bash' >> "$rc"; \
+    done
+ENV VOICEVOX_VVM_DIR=/opt/voicevox/vvm
+ENV VOICEVOX_ONNXRUNTIME_DIR=/opt/voicevox/onnxruntime
+ENV VOICEVOX_DICT_DIR=/opt/voicevox/dict
 ENV CUDA_HOME=/usr/local/cuda
 ENV CUDAToolkit_ROOT=/usr/local/cuda
 ENV PATH=/usr/local/cuda/bin:${PATH}
-ENV LD_LIBRARY_PATH=/usr/local/cuda/lib64:/usr/local/cuda/targets/aarch64-linux/lib:${LD_LIBRARY_PATH}
+ENV LD_LIBRARY_PATH=/opt/voicevox/onnxruntime/lib:/usr/local/cuda/lib64:/usr/local/cuda/targets/aarch64-linux/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}
 # Install requirements Python packages
 USER $USERNAME
-RUN pip install voicevox/*.whl &&\
-    pip install -r requirements.txt &&\
+RUN pip install -r requirements.txt &&\
     pip uninstall -y onnxruntime && \
     pip install --force-reinstall --no-deps /tmp/onnxruntime/Linux/Release/dist/*.whl && \
     pip install --force-reinstall --no-deps /tmp/ctranslate2/python/dist/*.whl

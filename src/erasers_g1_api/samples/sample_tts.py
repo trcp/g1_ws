@@ -15,7 +15,7 @@ def main():
     vui = VuiTTS(node)              # 英語用
     voicevox = VoicevoxTTS(node)    # 日本語用
 
-    voicevox.say('これはテストです．')
+    voicevox.say('これはテストです．生麦生米生卵生麦生米生卵生麦生米生卵生麦生米生卵生麦生米生卵生麦生米生卵生麦生米生卵')
 
 
 if __name__ == "__main__":
