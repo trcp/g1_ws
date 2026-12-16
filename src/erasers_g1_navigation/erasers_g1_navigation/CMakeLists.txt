@@ -12,6 +12,8 @@ install(DIRECTORY
   launch
   params
   config
+  cui_config
+  gui_config
   DESTINATION share/${PROJECT_NAME}/
 )
 

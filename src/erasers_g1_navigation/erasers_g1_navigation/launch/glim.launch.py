@@ -5,7 +5,7 @@ from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, ExecuteProcess
 from launch.conditions import IfCondition, UnlessCondition
-from launch.substitutions import EnvironmentVariable, LaunchConfiguration
+from launch.substitutions import EnvironmentVariable, LaunchConfiguration, PythonExpression
 
 
 def glim_wrapper_cmd(mode, config_path, use_sim_time, map_name, min_height, max_height, edited_dump_dir):
@@ -27,7 +27,9 @@ def glim_wrapper_cmd(mode, config_path, use_sim_time, map_name, min_height, max_
 def generate_launch_description():
     ld = LaunchDescription()
 
-    default_config_path = os.path.join(get_package_share_directory('erasers_g1_navigation'), 'config')
+    pkg_share_dir = get_package_share_directory('erasers_g1_navigation')
+    cui_config_path = os.path.join(pkg_share_dir, 'cui_config')
+    gui_config_path = os.path.join(pkg_share_dir, 'gui_config')
 
     config_path = LaunchConfiguration('config_path')
     use_sim_time = LaunchConfiguration('use_sim_time')
@@ -38,6 +40,15 @@ def generate_launch_description():
     min_height = LaunchConfiguration('min_height')
     max_height = LaunchConfiguration('max_height')
 
+    default_config_path = PythonExpression([
+        "'", gui_config_path, "' if '", display, "'.strip() else '", cui_config_path, "'",
+    ])
+
+    ld.add_action(DeclareLaunchArgument(
+        'display',
+        default_value=EnvironmentVariable('DISPLAY', default_value=''),
+        description='DISPLAY value used by GLIM GUI processes',
+    ))
     ld.add_action(DeclareLaunchArgument(
         'config_path',
         default_value=default_config_path,
@@ -52,11 +63,6 @@ def generate_launch_description():
         'edit_map',
         default_value='false',
         description='Run GLIM map_editor against /tmp/dump instead of glim_rosnode',
-    ))
-    ld.add_action(DeclareLaunchArgument(
-        'display',
-        default_value=EnvironmentVariable('DISPLAY', default_value=''),
-        description='DISPLAY value used by GLIM GUI processes',
     ))
     ld.add_action(DeclareLaunchArgument(
         'edited_dump_dir',

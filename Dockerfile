@@ -642,6 +642,7 @@ COPY --from=onnxruntime               /tmp/onnxruntime/build /tmp/onnxruntime
 COPY --from=glim /usr/local/lib/ /usr/local/lib/
 COPY --from=glim /usr/local/include/ /usr/local/include/
 COPY --from=glim /usr/local/share/glim /usr/local/share/glim
+COPY --from=glim /usr/local/share/iridescence /usr/local/share/iridescence 
 # Register VOICEVOX ONNX Runtime shared libraries, install voicevox_core wheel, and update ldconfig
 USER root
 RUN chmod -R a+rX /opt/voicevox && \
