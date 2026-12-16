@@ -72,4 +72,4 @@ ssh unitree@192.168.123.164
 
 ---
 
-- [🏡 README にもどる](/README.md)
+- [🏡 README にもどる](/README_ja.md)

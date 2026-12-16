@@ -81,4 +81,4 @@
 
 ---
 
-- [🏡 README にもどる](/README.md)
+- [🏡 README にもどる](/README_ja.md)
