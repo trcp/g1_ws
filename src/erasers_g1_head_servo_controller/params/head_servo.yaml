@@ -32,7 +32,7 @@ head_servo_node:
 
     # キャリブレーション方式 ("auto": Mode 5 自動コリジョン検知 / "manual": 手動キャリブレーション)
     calibration_mode: "auto"
-    calibration_file: ""              # 手動キャリブレーション結果 (calibration.txt) のパス。空の場合は下記の pan_zero / tilt_zero を使用
+    calibration_file: "~/colcon_ws/src/calibration.txt"              # 手動キャリブレーション結果 (calibration.txt) のパス。空の場合は下記の pan_zero / tilt_zero を使用
 
     # 自動キャリブレーション設定 (Mode 5 電流制限コリジョン検知)
     auto_calibrate: true
