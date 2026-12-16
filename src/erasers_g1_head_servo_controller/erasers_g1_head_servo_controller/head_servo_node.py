@@ -18,6 +18,8 @@ PROTOCOL_VERSION = 2.0
 
 ADDR_OPERATING_MODE = 11
 ADDR_CURRENT_LIMIT = 38
+ADDR_MAX_POSITION_LIMIT = 48
+ADDR_MIN_POSITION_LIMIT = 52
 ADDR_TORQUE_ENABLE = 64
 ADDR_HARDWARE_ERROR_STATUS = 70
 ADDR_POSITION_D_GAIN = 80
@@ -451,6 +453,10 @@ class HeadServoNode(Node):
             return False
         time.sleep(0.02)
 
+        if not self._is_current_based_mode():
+            if not self._ensure_position_limits(dxl_id, label):
+                return False
+
         if self._is_current_based_mode():
             # EEPROM のハードウェア電流上限は 1200mA に設定 (以降は TORQUE_OFF 不要で ADDR_GOAL_CURRENT にて制御)
             target_cur_limit = self._get_normal_current_limit(dxl_id)
@@ -483,10 +489,11 @@ class HeadServoNode(Node):
         present_pulse = self._read_position_unchecked(dxl_id, label)
         if present_pulse is None:
             return False
+        hold_pulse = self._clamp_pulse(present_pulse)
         if not self._write4(
             dxl_id,
             ADDR_GOAL_POSITION,
-            present_pulse,
+            hold_pulse,
             f'{label} hold present position',
         ):
             return False
@@ -506,6 +513,45 @@ class HeadServoNode(Node):
         elif dxl_id == self.tilt_id:
             self.last_tilt_goal_pulse = None
             self.last_tilt_profile_vel = self.move_profile_velocity
+        return True
+
+    def _ensure_position_limits(self, dxl_id: int, label: str) -> bool:
+        """Mode 3 用に EEPROM の Min/Max Position Limit を 0..4095 に保証する。"""
+        min_val, min_res, min_err = self.packet_handler.read4ByteTxRx(
+            self.port_handler, dxl_id, ADDR_MIN_POSITION_LIMIT)
+        max_val, max_res, max_err = self.packet_handler.read4ByteTxRx(
+            self.port_handler, dxl_id, ADDR_MAX_POSITION_LIMIT)
+
+        if (
+            min_res != COMM_SUCCESS
+            or min_err != 0
+            or min_val != MIN_POSITION_PULSE
+        ):
+            self.get_logger().info(
+                f'[{label}] Updating EEPROM Min Position Limit '
+                f'({min_val} -> {MIN_POSITION_PULSE})')
+            if not self._write4(
+                dxl_id, ADDR_MIN_POSITION_LIMIT, MIN_POSITION_PULSE,
+                f'{label} min position limit'
+            ):
+                return False
+            time.sleep(0.02)
+
+        if (
+            max_res != COMM_SUCCESS
+            or max_err != 0
+            or max_val != MAX_POSITION_PULSE
+        ):
+            self.get_logger().info(
+                f'[{label}] Updating EEPROM Max Position Limit '
+                f'({max_val} -> {MAX_POSITION_PULSE})')
+            if not self._write4(
+                dxl_id, ADDR_MAX_POSITION_LIMIT, MAX_POSITION_PULSE,
+                f'{label} max position limit'
+            ):
+                return False
+            time.sleep(0.02)
+
         return True
 
     def _write1(
