@@ -2,13 +2,36 @@
 home:
   ref_frame: map
   position:
-    - -3.3468
-    - -0.8488
-    - -2.4204
+    - -3.6150
+    - -1.8270
+    - -1.8950
 
 hsr:
   ref_frame: map
   position:
-    - 1.0571
-    - -3.2583
-    - 0.3270
+    - 1.8740
+    - -3.0680
+    - 0.6140
+
+entrance:
+  ref_frame: map
+  position:
+    - -3.6150
+    - -1.8270
+    - -1.8950
+
+living:
+  ref_frame: map
+  position:
+    - -3.2000
+    - -0.4080
+    - -1.1240
+
+hsr_intaraction:
+  ref_frame: map
+  position:
+    - 0.9890
+    - -3.2970
+    - 2.9520
+
+
