@@ -330,11 +330,21 @@ class _ActionCalls:
 class _StreamingAudioSession:
     """単一発話分の逐次音声送信パイプラインと再生完了待機を管理する．"""
 
-    def __init__(self, sender, app_name, stream_id, timeout_sec):
+    def __init__(
+        self,
+        sender,
+        app_name,
+        stream_id,
+        timeout_sec,
+        prebuffer_sec=0.8,
+        min_chunk_sec=0.6,
+    ):
         self._sender = sender
         self._app_name = app_name
         self._stream_id = stream_id
         self._timeout_sec = timeout_sec
+        self._prebuffer_bytes = int(round(max(0.0, float(prebuffer_sec)) * 32000.0))
+        self._min_chunk_bytes = int(round(max(0.0, float(min_chunk_sec)) * 32000.0))
         self._queue = queue.Queue()
         self._cancel_event = Event()
         self._worker_done = Event()
@@ -343,6 +353,8 @@ class _StreamingAudioSession:
         self._converter = None
         self._baseline = None
         self._eof_queued = False
+        self._last_send_started_at = 0.0
+        self._last_chunk_bytes = 0
         self.chunks_sent = 0
         self.bytes_sent = 0
         self.error_message = ""
@@ -371,7 +383,7 @@ class _StreamingAudioSession:
             if self._stop_sent or self.chunks_sent == 0:
                 return False
             self._stop_sent = True
-        return self._sender.send_stop_play(self._stream_id, timeout_sec=1.5)
+        return self._sender.send_stop_play(self._stream_id, timeout_sec=0.5)
 
     def cancel(self):
         """送信パイプラインを停止し，必要ならロボットへ STOP_PLAY を送る．"""
@@ -401,6 +413,8 @@ class _StreamingAudioSession:
             self.bytes_sent,
             playback_timeout_sec,
             self._cancel_event,
+            last_send_started_at=self._last_send_started_at,
+            last_chunk_bytes=self._last_chunk_bytes,
         )
         self._send_stop_once()
         return bool(completed)
@@ -411,6 +425,7 @@ class _StreamingAudioSession:
             return True
         if self._baseline is None:
             self._baseline = self._sender.audio_snapshot()
+        send_started_at = time.monotonic()
         ok, err = self._sender.send_start_play(
             self._app_name,
             self._stream_id,
@@ -421,6 +436,8 @@ class _StreamingAudioSession:
         if not ok:
             self.error_message = err or "START_PLAY failed"
             return False
+        self._last_send_started_at = send_started_at
+        self._last_chunk_bytes = len(pcm_16k)
         self.chunks_sent += 1
         self.bytes_sent += len(pcm_16k)
         return True
@@ -439,26 +456,26 @@ class _StreamingAudioSession:
         return self._converter.convert(raw_chunk)
 
     def _worker_loop(self):
-        """キューに届いたチャンクを結合しながら逐次送信する．"""
+        """プリバッファと最小バッチ単位でチャンクを結合しながら逐次送信する．"""
         try:
-            while not self._cancel_event.is_set():
+            pending_pcm = bytearray()
+            eof_seen = False
+
+            while not self._cancel_event.is_set() and not eof_seen:
                 try:
                     item = self._queue.get(timeout=0.05)
                 except queue.Empty:
                     continue
 
                 if item is None:
-                    break
+                    eof_seen = True
+                else:
+                    converted = self._process_raw_chunk(item)
+                    if converted:
+                        pending_pcm.extend(converted)
 
-                pcm_batch = bytearray()
-                eof_seen = False
-
-                converted = self._process_raw_chunk(item)
-                if converted:
-                    pcm_batch.extend(converted)
-
-                # 送信中に溜まった後続チャンクをまとめて変換し往復回数を削減する．
-                while not self._cancel_event.is_set():
+                # 送信待ちやキュー内に滞留している後続チャンクをまとめて取り込む．
+                while not self._cancel_event.is_set() and not eof_seen:
                     try:
                         extra = self._queue.get_nowait()
                     except queue.Empty:
@@ -468,13 +485,16 @@ class _StreamingAudioSession:
                         break
                     converted_extra = self._process_raw_chunk(extra)
                     if converted_extra:
-                        pcm_batch.extend(converted_extra)
+                        pending_pcm.extend(converted_extra)
 
-                if pcm_batch and not self._send_pcm(bytes(pcm_batch)):
-                    break
-
-                if eof_seen:
-                    break
+                target_bytes = (
+                    self._prebuffer_bytes if self.chunks_sent == 0 else self._min_chunk_bytes
+                )
+                if pending_pcm and (eof_seen or len(pending_pcm) >= target_bytes):
+                    payload = bytes(pending_pcm)
+                    pending_pcm.clear()
+                    if not self._send_pcm(payload):
+                        break
 
             if not self._cancel_event.is_set() and not self.error_message:
                 if self._converter is not None:
@@ -503,9 +523,11 @@ class _StreamingAudioSender:
         audio_msg_topic="/audio_msg",
         app_name="erasers_g1_audio",
         api_timeout_sec=10.0,
-        playback_completion_quiet_sec=0.3,
+        playback_completion_quiet_sec=0.15,
         playback_start_timeout_sec=5.0,
         playback_finish_grace_sec=10.0,
+        prebuffer_sec=0.8,
+        min_chunk_sec=0.6,
     ):
         self.node = node
         self._response_topic = response_topic
@@ -514,6 +536,8 @@ class _StreamingAudioSender:
         self._quiet_sec = playback_completion_quiet_sec
         self._start_timeout_sec = playback_start_timeout_sec
         self._finish_grace_sec = playback_finish_grace_sec
+        self._prebuffer_sec = max(0.0, float(prebuffer_sec))
+        self._min_chunk_sec = max(0.0, float(min_chunk_sec))
 
         self._lock = Lock()
         self._next_id = max(1, time.monotonic_ns())
@@ -528,6 +552,7 @@ class _StreamingAudioSender:
         self._last_stopped_seq = 0
         self._last_playing_time = 0.0
         self._last_stopped_time = 0.0
+        self._playing_events = []
 
         cb_group = ReentrantCallbackGroup()
         self._request_pub = node.create_publisher(
@@ -569,6 +594,8 @@ class _StreamingAudioSender:
             self._app_name,
             stream_id,
             self._api_timeout_sec,
+            prebuffer_sec=self._prebuffer_sec,
+            min_chunk_sec=self._min_chunk_sec,
         )
 
     def audio_snapshot(self):
@@ -615,10 +642,20 @@ class _StreamingAudioSender:
                 if state_val == 1:
                     self._last_playing_seq = self._transition_seq
                     self._last_playing_time = now
+                    self._playing_events.append((self._transition_seq, now))
+                    if len(self._playing_events) > 256:
+                        del self._playing_events[:-256]
                 else:
                     self._last_stopped_seq = self._transition_seq
                     self._last_stopped_time = now
                 self._audio_condition.notify_all()
+
+    def _first_playing_time_after(self, base_seq):
+        """指定シーケンス以降で最初に観測された PLAYING 時刻を返す．"""
+        for seq, played_at in self._playing_events:
+            if seq > base_seq:
+                return played_at
+        return self._last_playing_time
 
     def _call_voice_api(
         self,
@@ -679,7 +716,7 @@ class _StreamingAudioSender:
             cancel_event=cancel_event,
         )
 
-    def send_stop_play(self, stream_id, timeout_sec=1.5):
+    def send_stop_play(self, stream_id, timeout_sec=0.5):
         """STOP_PLAY (1004) で音声再生停止を送信する．"""
         ok, _ = self._call_voice_api(
             self.API_STOP_PLAY,
@@ -690,7 +727,15 @@ class _StreamingAudioSender:
         )
         return ok
 
-    def wait_for_playback_completion(self, baseline, bytes_sent, timeout_sec, cancel_event):
+    def wait_for_playback_completion(
+        self,
+        baseline,
+        bytes_sent,
+        timeout_sec,
+        cancel_event,
+        last_send_started_at=0.0,
+        last_chunk_bytes=0,
+    ):
         """PLAYING 観測後，再生長と静穏時間を考慮して STOPPED 安定を待つ．"""
         base_seq = 0 if baseline is None else baseline["transition_seq"]
         start_timeout = min(self._start_timeout_sec, timeout_sec)
@@ -709,10 +754,10 @@ class _StreamingAudioSender:
             return False
 
         with self._audio_condition:
-            first_playing_time = self._last_playing_time
-            min_stop_seq = max(self._last_playing_seq, base_seq)
+            first_playing_time = self._first_playing_time_after(base_seq)
 
         expected_duration = float(bytes_sent) / 32000.0
+        last_chunk_duration = float(last_chunk_bytes) / 32000.0
         finish_timeout = min(
             timeout_sec,
             max(self._start_timeout_sec, expected_duration + self._finish_grace_sec),
@@ -722,10 +767,11 @@ class _StreamingAudioSender:
             if cancel_event.is_set():
                 return True
             with self._audio_condition:
+                live_min_stop_seq = max(self._last_playing_seq, base_seq)
                 if (
                     not self._state_received
                     or self._last_state != 0
-                    or self._last_stopped_seq <= min_stop_seq
+                    or self._last_stopped_seq <= live_min_stop_seq
                 ):
                     return False
                 now = time.monotonic()
@@ -733,7 +779,12 @@ class _StreamingAudioSender:
                 duration_ok = (now - first_playing_time) >= max(
                     0.0, expected_duration - self._quiet_sec
                 )
-                return quiet_ok and duration_ok
+                tail_ok = (
+                    last_send_started_at <= 0.0
+                    or self._last_stopped_time >= last_send_started_at
+                    or (now - last_send_started_at) >= last_chunk_duration
+                )
+                return quiet_ok and duration_ok and tail_ok
 
         if not wait_condition(
             self.node, stopped_stable, finish_timeout, wake_condition=self._audio_condition

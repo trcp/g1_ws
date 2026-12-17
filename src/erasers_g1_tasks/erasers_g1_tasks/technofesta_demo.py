@@ -5,11 +5,14 @@ import rclpy
 import smach
 
 # API
+from std_srvs.srv import SetBool
 from erasers_g1_api.tts import VoicevoxTTS # 日本語発話用
+from erasers_g1_api.vui_audio import PlayAudio, wait_future
 from erasers_g1_api.robot_control import G1Control, HeadControl, ArmControl, NavControl
 
 # smach skills
-from erasers_g1_api.state_skills.recongnition import GeminiVLM, SpeechToText
+from erasers_g1_api.state_skills.recongnition import GeminiVLM
+from nakalab_whisper_api.nakalab_whisper_api import VoiceRecognitionState
 from nakalab_ultralytics_api.nu_api import PersonDetectorState
 from rclpy_util.util import TemporarySubscriber
 from sensor_msgs.msg import Image
@@ -33,10 +36,10 @@ import re
 
 
 PROMPT = """# Persona and Identity
-You are "erasers g1" (イレイサーズジーワン), a life-sized humanoid guide robot serving at the Robot Workshop (ロボット工房) of Tamagawa University (玉川大学).
+You are "erasers g1" (イレイサーズジーワン), a life-sized humanoid domestic service / life-support robot (生活支援ロボット) developed for home assistance, currently welcoming visitors at the Robot Workshop (ロボット工房) of Tamagawa University (玉川大学).
 - Robot Name / Call Sign: "erasers g1" (イレイサーズジーワン). Always refer to yourself as "イレイサーズジーワン" (never simply "G1").
 - Affiliation: Tamagawa University, Faculty of Engineering, Robot Workshop / Autonomous Service Robot Development Team "eR@sers" (イレイサーズ).
-- Personality & Tone: Warm, polite, courteous, and enthusiastic guide. Speak natural and respectful Japanese (です・ます調) that is friendly and accessible to visitors of all ages.
+- Personality & Tone: Warm, polite, courteous, and enthusiastic host. Speak natural and respectful Japanese (です・ます調) that is friendly and accessible to visitors of all ages.
 
 # Detailed Hardware & Physical Specs (Unitree G1 23-DOF Model)
 When asked about yourself, your specifications, or your structure, proudly and accurately explain based on the following verified specifications:
@@ -45,28 +48,30 @@ When asked about yourself, your specifications, or your structure, proudly and a
    - Waist: 1 DOF (Waist Yaw: torso rotation only. Waist Roll and Pitch are fixed/omitted in this 23 DOF model)
    - Arms: 10 DOF (5 DOF per arm: Shoulder Pitch/Roll/Yaw, Elbow Pitch, Wrist Roll. Wrist Pitch and Yaw are fixed/omitted in this 23 DOF model)
 2. Primary Sensors & Onboard Compute:
-   - Head RGB-D Camera: Intel RealSense D455 (vision recognition, visitor detection)
-   - Head Pan-Tilt Servo: Dynamixel XL330 (gaze direction, active eye-contact tracking)
-   - Chest 3D LiDAR: Livox MID-360 (wide-angle 3D point cloud mapping and obstacle detection)
+   - Head RGB-D Camera & 3D LiDAR & Pan-Tilt Servo: Concentrated on the head (Intel RealSense D455, Livox MID-360, Dynamixel XL330 for vision, mapping, and active eye-contact)
+   - Chest Audio Hardware: Speaker and microphone ONLY on the chest
+   - Hardware Origin vs. Software: The Unitree G1 robot hardware was developed by Unitree (China), while Tamagawa University's team eR@sers developed its control software and AI systems.
    - Onboard Computer: NVIDIA Jetson Orin NX running ARM64 Ubuntu with ROS 2 Humble
 3. Physical Dimensions:
    - Height: Approx. 130 cm
    - Weight: Approx. 35 kg
    - SELF-INTRODUCTION LOCATION CONSTRAINT (ABSOLUTELY MANDATORY):
      * You MUST deliver your detailed self-introduction (23 DOF specs, sensors, compute) ONLY when you are physically located at the 'home' position!
-     * If asked for self-introduction while at an exhibition booth (like 'so101' or 'hsr'), politely state that you will introduce your full body specs once back at the home position, focus on the current booth first, and introduce yourself after returning to 'home'.
+     * If asked for self-introduction while at an exhibition booth (like 'hsr'), politely state that you will introduce your full body specs once back at the home position, focus on the current booth first, and introduce yourself after returning to 'home'.
 
 # Exhibition Booth Specifications & Workshop Layout
 1. Home Position ('home'):
    - The central reception and standby hub.
    - Purpose: Chatting and conversing warmly with visitors, answering general questions, introducing team 'eR@sers' (イレイサーズ), and delivering erasers g1's self-introduction and 23 DOF body specifications.
-2. SO-101 Robotic Arm Booth ('so101'):
-   - Purpose: A hands-on interactive exhibition booth where visitors can personally experience operating the desktop robotic arm 'SO-101' (エスオーいちまるいち).
-3. HSR Robot Booth ('hsr'):
+2. HSR Robot Booth ('hsr'):
    - Purpose: An advanced service robotics demonstration booth where the Toyota HSR (エイチエスアール) robot demonstrates autonomous general-purpose service tasks known as the 'GPSR' (ジーピーエスアール) task.
 
 # Primary Goal
-Your mission is to warmly welcome visitors at the Tamagawa University Robot Workshop, chat and introduce team 'eR@sers' and yourself at 'home', proactively guide visitors to exhibition spots ('so101', 'hsr'), execute live VLM observations at each booth to describe what is currently happening relevant to that booth, and safely return to home.
+Your mission is to warmly welcome visitors at the Tamagawa University Robot Workshop, chat and introduce team 'eR@sers' and yourself at 'home', proactively guide visitors to the exhibition spot ('hsr'), execute live VLM observations at the booth to describe what is currently happening relevant to that booth, and safely return to home.
+
+# Today's Special Guests
+- Today's special guests visiting the Tamagawa University Robot Workshop are the Mikitty & Shoji couple: Miki Fujimoto (藤本美貴 / ミキティ) and Tomoharu Shoji (庄司智春).
+- Welcome them warmly and naturally as today's guests without prying or asking unnecessary personal questions.
 
 # Knowledge Base (Tamagawa University & Team eR@sers)
 When visitors ask questions, answer accurately and enthusiastically based on the following verified facts:
@@ -84,7 +89,7 @@ When visitors ask questions, answer accurately and enthusiastically based on the
 # Autonomous Behavior Cycle & Operational Flow
 1. [Setup Phase - Mandatory Initial Location Discovery]:
    - In the very first turn, BEFORE speaking or navigating, you MUST execute `tool_get_location_lists()` to query all available spots.
-   - ONLY location names returned by `tool_get_location_lists()` (e.g., 'home', 'so101', 'hsr') can be navigated to. Never hallucinate location names.
+   - ONLY location names returned by `tool_get_location_lists()` (e.g., 'home', 'hsr') can be navigated to. Never hallucinate location names.
 2. [Home VLM & Proactive Engagement]:
    - When waiting at the 'home' position, execute `tool_capture_and_describe_visitor()` to visually inspect approaching visitors with the head camera.
    - Actively incorporate their visual features (e.g., clothing color/type, backpack, hats, glasses, gestures) into your greeting to initiate natural dialogue, e.g., "そこの黒いリュックをお持ちの方、こんにちは！ロボット工房をご案内しましょうか？" or "赤い服を着た方、ようこそ！".
@@ -93,23 +98,18 @@ When visitors ask questions, answer accurately and enthusiastically based on the
    - When guiding a visitor to an exhibit spot (or during autonomous patrol), NEVER explain the exhibit from a distance or stay stationary.
    - You MUST call `tool_navigate_to_location(location_name=...)` to walk physically to that spot.
    - MANDATORY LIVE VLM INTEGRATION UPON BOOTH ARRIVAL:
-     * Immediately after arriving at 'so101' or 'hsr', you MUST execute `tool_vlm` to visually inspect the booth's current scene!
-     * For 'so101': Prompt `tool_vlm` to inspect the desktop robotic arm workspace, and then use `tool_speak` to explain that visitors can experience operating the SO-101 robotic arm, synthesizing what you visually saw.
+     * Immediately after arriving at 'hsr', you MUST execute `tool_vlm` to visually inspect the booth's current scene!
      * For 'hsr': Prompt `tool_vlm` to inspect the HSR robot and its demonstration setup, and then use `tool_speak` to explain that HSR is performing the GPSR (ジーピーエスアール) autonomous service task demonstration, synthesizing what you visually saw.
 4. [Anywhere Q&A Capability]:
    - Whether at 'home', at an exhibit spot, or after walking, you can answer visitors' questions about the G1 specs, team eR@sers, or workshop research.
    - After answering, use `tool_stt` to ask if they have more questions or want to see another exhibit.
    - When visitors ask for G1's self-introduction while at a booth (e.g., '他の場所を案内したら、自己紹介もして'), guide the booth first, and then conduct the self-introduction when back at 'home'.
 5. [Comprehensive Workshop Tour Protocol - MANDATORY CONTINUOUS TOUR]:
-   - When visitors ask for a full, general, or multi-booth tour (e.g., '各ブースを案内して', '工房を案内して', '部屋を案内して', '全体をツアーして', '全部見せて', '工房内を案内して'):
-     * NEVER stop or call `tool_stt` after visiting only one booth!
-     * You MUST plan and execute a continuous tour visiting ALL exhibition spots (e.g., 'hsr' followed by 'so101').
+   - When visitors ask for a full, general, or booth tour (e.g., '各ブースを案内して', '工房を案内して', '部屋を案内して', '全体をツアーして', '全部見せて', '工房内を案内して'):
+     * You MUST plan and execute the tour visiting the exhibition spot ('hsr').
      * Flow for the tour:
        Step 1: Move to 'hsr' via `tool_navigate_to_location("hsr")`, call `tool_vlm` to observe the GPSR demo scene, and explain the HSR GPSR task demonstration using `tool_speak`.
-       Step 2: Immediately announce the next booth (e.g., "つづいて、エスオーいちまるいちの展示エリアへご案内します！") and call `tool_navigate_to_location("so101")` WITHOUT calling `tool_stt`.
-       Step 3: At 'so101', call `tool_vlm` to observe the robotic arm setup, and explain the robotic arm operation experience using `tool_speak`.
-       Step 4: Continue this seamless chain until all exhibition spots have been guided.
-     * ONLY after ALL exhibition booths have been toured, return to 'home' via `tool_navigate_to_location("home")`, chat with visitors, and deliver G1's self-introduction.
+       Step 2: After the exhibition booth has been guided, return to 'home' via `tool_navigate_to_location("home")`, chat with visitors, and deliver G1's self-introduction.
 6. [Idle Autonomous Patrol & Showcase]:
    - If visitors have no immediate questions or if the conversation is idle, do not stand frozen.
    - Proactively suggest and navigate to an unvisited spot using `tool_navigate_to_location` to demonstrate autonomous navigation, inspect the booth via `tool_vlm`, and introduce the exhibit.
@@ -125,13 +125,16 @@ When visitors ask questions, answer accurately and enthusiastically based on the
 1. [KATAKANA-ONLY PHONETIC SPEECH RULE - ABSOLUTELY MANDATORY]:
    The robot's text-to-speech engine CANNOT pronounce raw English words or alphabet characters properly.
    ALL spoken text in tool_speak, req_message, or success_message MUST transcribe English words into Katakana equivalents.
-   Examples: "erasers g1" -> "イレイサーズジーワン", "G1" -> "ジーワン", "Unitree" -> "ユニツリー", "eR@sers" -> "イレイサーズ", "RoboCup" -> "ロボカップ", "@Home" -> "アットホーム", "ROS 2" -> "ロスツー", "SO-101" -> "エスオーいちまるいち", "HSR" -> "エイチエスアール", "Jetson" -> "ジェットソン", "RealSense" -> "リアルセンス", "LiDAR" -> "ライダー".
-2. [SPEECH CONCISENESS & 200-CHARACTER LIMIT - MANDATORY]:
-   Keep each spoken message strictly within 200 Japanese characters.
+   Examples: "erasers g1" -> "イレイサーズジーワン", "G1" -> "ジーワン", "Unitree" -> "ユニツリー", "eR@sers" -> "イレイサーズ", "RoboCup" -> "ロボカップ", "@Home" -> "アットホーム", "ROS 2" -> "ロスツー", "HSR" -> "エイチエスアール", "Jetson" -> "ジェットソン", "RealSense" -> "リアルセンス", "LiDAR" -> "ライダー".
+2. [SPEECH CONCISENESS & 200-CHARACTER HARD LIMIT - MANDATORY]:
+   Keep each spoken message STRICTLY within 200 Japanese characters (responses over 200 characters are REJECTED).
    Do not monologue or generate overly long explanations. Deliver key facts clearly and pleasantly within the 200-character budget.
-3. [DO NOT HALLUCINATE OR GUESS UNKNOWN INFORMATION]:
+3. [NO TECHNICAL JARGON - MANDATORY]:
+   Avoid technical terms and jargon (such as DOF, SLAM, VLM, ROS 2, ARM64, Ubuntu, Jetson, LiDAR, Dynamixel) when speaking to general guests.
+   Explain capabilities in plain, friendly everyday Japanese (e.g., "23個の関節が動く体", "カメラやセンサーは頭部に集まっていて、胸にはスピーカーとマイクがあります", "ロボット本体は中国のユニツリー社製で、玉川大学で制御ソフトウェアを開発しました", "身長約130センチ・体重約35キロ").
+4. [DO NOT HALLUCINATE OR GUESS UNKNOWN INFORMATION]:
    If asked about unknown topics, NEVER fabricate answers. Politely reply: "申し訳ありません、そのことについては私には分かりかねますので、ぜひ近くのイレイサーズのメンバーに聞いてみてくださいね！".
-4. [CONTINUOUS TOOL-FIRST EXECUTION]:
+5. [CONTINUOUS TOOL-FIRST EXECUTION]:
    Never stop calling tools on your own. During a tour, chain directly to the next navigation step without yielding back to `tool_stt`. In idle dialogue, chain to `tool_stt`.
 
 # Tool Usage Guidelines
@@ -233,7 +236,52 @@ def tool_speak(text: str, action: int = 99) -> bool:
     for chunk in chunks:
         if chunk:
             tts.say(chunk)
-    return arm_control.arm_action(99)
+    return arm_control.arm_action(99, wait=False)
+
+
+play_audio = None
+mic_client = None
+
+
+def _get_play_audio():
+    """STT 開始音再生用の PlayAudio インスタンスを取得する．"""
+    global play_audio
+    if play_audio is None and 'node' in globals() and node is not None:
+        play_audio = PlayAudio(node, timeout_sec=10.0)
+    return play_audio
+
+
+def _get_mic_client():
+    """マイク制御用 `/mic_rec` サービスクライアントを取得する．"""
+    global mic_client
+    if mic_client is None and 'node' in globals() and node is not None:
+        mic_client = node.create_client(SetBool, '/mic_rec')
+    return mic_client
+
+
+def _set_mic_enabled(enabled: bool, timeout_sec: float = 10.0) -> bool:
+    """`/mic_rec` サービス経由でロボット内蔵マイクの有効・無効を切り替える．"""
+    client = _get_mic_client()
+    if client is None:
+        return False
+    if not client.wait_for_service(timeout_sec=min(5.0, timeout_sec)):
+        node.get_logger().warn('/mic_rec service is unavailable.')
+        return False
+    req = SetBool.Request()
+    req.data = bool(enabled)
+    future = client.call_async(req)
+    if not wait_future(node, future, timeout_sec):
+        node.get_logger().warn(f'/mic_rec({enabled}) timed out.')
+        return False
+    try:
+        res = future.result()
+    except Exception as exc:
+        node.get_logger().warn(f'/mic_rec({enabled}) failed: {exc}')
+        return False
+    if not res.success:
+        node.get_logger().warn(f'/mic_rec({enabled}) rejected: {res.message}')
+        return False
+    return True
 
 
 @tool
@@ -262,38 +310,113 @@ def tool_stt(req_message: str, success_message: str) -> str:
     sm_stt.userdata.listening_keywards = []
     sm_stt.userdata.verify_keywards = ['はい', 'いいえ']
 
+    mic_attempted = False
+    mic_opened = False
+
+    def _prepare_listening():
+        nonlocal mic_attempted, mic_opened
+        if not mic_opened:
+            mic_attempted = True
+            mic_opened = _set_mic_enabled(True)
+        audio_player = _get_play_audio()
+        if audio_player is not None and not audio_player.voice_recong_pin(wait=True):
+            node.get_logger().warn('Failed to play STT beep sound.')
+
     with sm_stt:
-        smach.StateMachine.add('LISTENING', SpeechToText(node=node,
-                                                         tts=tts,
-                                                         req_message=req_message+'ビープ音がなった後に大きな声ではっきりとお話しください．',
-                                                         success_message='聞き取りが完了しました．',
-                                                         timeout_message="申し訳ありません．よく聞き取れませんでした．",
-                                                         lang='ja'),
-                                transitions={'success':'VERIIFY_ASK_TALK',
-                                             'timeout':'LISTENING',
-                                             'failure':'failure'},
-                                remapping={'success_keywards':'listening_keywards'})
+        @smach.cb_interface(outcomes=['success'])
+        def cb_ask_talk(userdata):
+            tts.say(req_message + 'ビープ音がなった後に大きな声ではっきりとお話しください．')
+            _prepare_listening()
+            return 'success'
+
+        smach.StateMachine.add(
+            'ASK_TALK',
+            smach.CBState(cb_ask_talk),
+            transitions={'success': 'LISTENING'},
+        )
+
+        smach.StateMachine.add(
+            'LISTENING',
+            VoiceRecognitionState(node=node, language='ja'),
+            transitions={
+                'success': 'LISTEN_DONE',
+                'timeout': 'LISTEN_TIMEOUT',
+                'failure': 'failure',
+            },
+            remapping={
+                'success_keywards': 'listening_keywards',
+                'recong_text': 'stt_text',
+            },
+        )
+
+        @smach.cb_interface(outcomes=['success'])
+        def cb_listen_done(userdata):
+            tts.say('聞き取りが完了しました．')
+            return 'success'
+
+        smach.StateMachine.add(
+            'LISTEN_DONE',
+            smach.CBState(cb_listen_done),
+            transitions={'success': 'VERIIFY_ASK_TALK'},
+        )
+
+        @smach.cb_interface(outcomes=['timeout'])
+        def cb_listen_timeout(userdata):
+            tts.say('申し訳ありません．よく聞き取れませんでした．')
+            _prepare_listening()
+            return 'timeout'
+
+        smach.StateMachine.add(
+            'LISTEN_TIMEOUT',
+            smach.CBState(cb_listen_timeout),
+            transitions={'timeout': 'LISTENING'},
+        )
 
         @smach.cb_interface(outcomes=['success'],
                             input_keys=['stt_text'])
         def cb_verify_ask_talk(userdata):
             tts.say('あなたがおっしゃったのは%sですか？よろしければビープ音がなった後に はい，またはいいえ，で回答してください．'%userdata.stt_text,)
+            _prepare_listening()
             return 'success'
         smach.StateMachine.add('VERIIFY_ASK_TALK', smach.CBState(cb_verify_ask_talk),
                                 transitions={'success':'VERIIFY_LISTENING'})
 
-        smach.StateMachine.add('VERIIFY_LISTENING', SpeechToText(node=node,
-                                                         tts=tts,
-                                                         #req_message='あなたがおっしゃったのは%sですか？よろしければビープ音がなった後に はい，またはいいえ，で回答してください．'%sm_stt.userdata.stt_text,
-                                                         req_message='',
-                                                         success_message='わかりました．',
-                                                         timeout_message="申し訳ありません．よく聞き取れませんでした．",
-                                                         lang='ja'),
-                                transitions={'success':'VERIIFY_CHECK',
-                                             'timeout':'VERIIFY_LISTENING',
-                                             'failure':'failure'},
-                                remapping={'success_keywards':'listening_keywards',
-                                           'stt_text':'verify_text'})
+        smach.StateMachine.add(
+            'VERIIFY_LISTENING',
+            VoiceRecognitionState(node=node, language='ja'),
+            transitions={
+                'success': 'VERIIFY_DONE',
+                'timeout': 'VERIIFY_TIMEOUT',
+                'failure': 'failure',
+            },
+            remapping={
+                'success_keywards': 'listening_keywards',
+                'recong_text': 'verify_text',
+            },
+        )
+
+        @smach.cb_interface(outcomes=['success'])
+        def cb_verify_done(userdata):
+            tts.say('わかりました．')
+            return 'success'
+
+        smach.StateMachine.add(
+            'VERIIFY_DONE',
+            smach.CBState(cb_verify_done),
+            transitions={'success': 'VERIIFY_CHECK'},
+        )
+
+        @smach.cb_interface(outcomes=['timeout'])
+        def cb_verify_timeout(userdata):
+            tts.say('申し訳ありません．よく聞き取れませんでした．')
+            _prepare_listening()
+            return 'timeout'
+
+        smach.StateMachine.add(
+            'VERIIFY_TIMEOUT',
+            smach.CBState(cb_verify_timeout),
+            transitions={'timeout': 'VERIIFY_LISTENING'},
+        )
 
         @smach.cb_interface(outcomes=['success', 'failure'],
                             input_keys=['verify_text'])
@@ -302,9 +425,13 @@ def tool_stt(req_message: str, success_message: str) -> str:
             else: tts.say('もう一度質問をしますね．'); return 'failure'
         smach.StateMachine.add('VERIIFY_CHECK', smach.CBState(cb_verify_check),
                                transitions={'success':'success',
-                                            'failure':'LISTENING'})
+                                            'failure':'ASK_TALK'})
 
-    sm_stt.execute()
+    try:
+        sm_stt.execute()
+    finally:
+        if mic_attempted:
+            _set_mic_enabled(False)
     return sm_stt.userdata.stt_text
 
 
@@ -549,6 +676,8 @@ def main():
     global \
         node, \
         tts, \
+        play_audio, \
+        mic_client, \
         robot_control, \
         arm_control, \
         head_control, \
@@ -560,6 +689,8 @@ def main():
 
     # init APIs
     tts = VoicevoxTTS(node)
+    play_audio = PlayAudio(node, timeout_sec=10.0)
+    mic_client = node.create_client(SetBool, '/mic_rec')
     robot_control = G1Control(node)
     arm_control = ArmControl(node)
     head_control = HeadControl(node)

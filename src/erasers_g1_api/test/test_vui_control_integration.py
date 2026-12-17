@@ -725,6 +725,8 @@ def test_voicevox_tts_streaming_chunks_before_synthesis_completes(vui):
             vui.node,
             timeout_sec=5,
             playback_completion_quiet_sec=0.1,
+            prebuffer_sec=0.0,
+            min_chunk_sec=0.0,
         )
         assert tts.say(
             '逐次ストリーミングの検証',
@@ -795,7 +797,12 @@ def test_voicevox_tts_cancel_aborts_action_and_stops_stream(vui):
         cancel_callback=lambda _: CancelResponse.ACCEPT,
     )
     try:
-        tts = VoicevoxTTS(vui.node, timeout_sec=5)
+        tts = VoicevoxTTS(
+            vui.node,
+            timeout_sec=5,
+            prebuffer_sec=0.0,
+            min_chunk_sec=0.0,
+        )
         result_holder = []
         worker = threading.Thread(
             target=lambda: result_holder.append(tts.say('キャンセル確認の長い発話')),
@@ -808,6 +815,196 @@ def test_voicevox_tts_cancel_aborts_action_and_stops_stream(vui):
         assert result_holder == [False]
         assert canceled_on_server.is_set()
         wait_for(lambda: any(api == 1004 for _, api, _, _ in vui.requests), timeout=3.0)
+    finally:
+        server.destroy()
+
+
+def test_voicevox_tts_prebuffers_and_batches_small_chunks(vui):
+    """小チャンクを prebuffer_sec/min_chunk_sec で結合し、短文は EOF で即時送信することを検証する。"""
+    from erasers_g1_api.tts import VoicevoxTTS
+    from voicevox_ros2_msgs.action import Speaking
+
+    # 24kHz / 1ch / 16bit の 1.0s 分 (0.2s x 5チャンク = 各 9600 bytes)
+    long_wav = _make_pcm_wav_bytes(sample_rate=24000, frames=24000)
+    long_header = long_wav[:44]
+    long_pcm = long_wav[44:]
+    chunks_long = [long_pcm[i * 9600:(i + 1) * 9600] for i in range(5)]
+
+    # 24kHz / 1ch / 16bit の 0.3s 分 (prebuffer 0.8s 未満の短文)
+    short_wav = _make_pcm_wav_bytes(sample_rate=24000, frames=7200)
+    short_header, short_chunk = short_wav[:44], short_wav[44:]
+
+    streamed_after_three = []
+    streamed_after_four = []
+    mode = {'short': False}
+
+    def execute_cb(goal_handle):
+        if mode['short']:
+            for msg, data in (
+                ('Synthesizing audio (header)', short_header),
+                ('Synthesizing audio (chunk 1)', short_chunk),
+            ):
+                fb = Speaking.Feedback()
+                fb.status = Speaking.Feedback.GENERATING
+                fb.message = msg
+                fb.wav_chunk = list(data)
+                goal_handle.publish_feedback(fb)
+            goal_handle.succeed()
+            res = Speaking.Result()
+            res.success = True
+            res.wav_data = list(short_wav)
+            return res
+
+        fb = Speaking.Feedback()
+        fb.status = Speaking.Feedback.GENERATING
+        fb.message = 'Synthesizing audio (header)'
+        fb.wav_chunk = list(long_header)
+        goal_handle.publish_feedback(fb)
+
+        for idx in range(3):
+            fb = Speaking.Feedback()
+            fb.status = Speaking.Feedback.GENERATING
+            fb.message = f'Synthesizing audio (chunk {idx + 1})'
+            fb.wav_chunk = list(chunks_long[idx])
+            goal_handle.publish_feedback(fb)
+
+        # 0.6s (< prebuffer 0.8s) 時点ではまだ START_PLAY が送信されないこと。
+        time.sleep(0.15)
+        streamed_after_three.append(
+            sum(1 for _, api, _, _ in vui.requests if api == 1003)
+        )
+
+        # 第 4 チャンク (累計 0.8s) で初回プリバッファが一括送信されること。
+        fb = Speaking.Feedback()
+        fb.status = Speaking.Feedback.GENERATING
+        fb.message = 'Synthesizing audio (chunk 4)'
+        fb.wav_chunk = list(chunks_long[3])
+        goal_handle.publish_feedback(fb)
+        wait_for(lambda: any(api == 1003 for _, api, _, _ in vui.requests), timeout=3.0)
+        streamed_after_four.append(
+            sum(1 for _, api, _, _ in vui.requests if api == 1003)
+        )
+
+        fb = Speaking.Feedback()
+        fb.status = Speaking.Feedback.GENERATING
+        fb.message = 'Synthesizing audio (chunk 5)'
+        fb.wav_chunk = list(chunks_long[4])
+        goal_handle.publish_feedback(fb)
+
+        goal_handle.succeed()
+        res = Speaking.Result()
+        res.success = True
+        res.wav_data = list(long_wav)
+        return res
+
+    def play(api):
+        if api == 1003:
+            vui.play_state(1)
+            vui.later(0.35, lambda: vui.play_state(0))
+
+    server = ActionServer(
+        vui.node,
+        Speaking,
+        '/speak',
+        execute_cb,
+        callback_group=ReentrantCallbackGroup(),
+        goal_callback=lambda _: GoalResponse.ACCEPT,
+        cancel_callback=lambda _: CancelResponse.ACCEPT,
+    )
+    vui.voice_hook = play
+    try:
+        tts = VoicevoxTTS(
+            vui.node,
+            timeout_sec=5,
+            playback_completion_quiet_sec=0.1,
+            prebuffer_sec=0.8,
+            min_chunk_sec=0.6,
+        )
+        assert tts.say('プリバッファ結合の検証')
+        assert streamed_after_three == [0]
+        assert streamed_after_four == [1]
+
+        start_requests = [r for _, api, r, _ in vui.requests if api == 1003]
+        assert len(start_requests) == 2
+        # 初回送信は 0.8s 分 (約 25600 bytes), 2 回目は残り 0.2s 分 (約 6400 bytes)
+        assert 25400 <= len(start_requests[0].binary) <= 25700
+        assert 6200 <= len(start_requests[1].binary) <= 6500
+
+        mode['short'] = True
+        assert tts.say('短文の即時フラッシュ')
+        short_requests = [r for _, api, r, _ in vui.requests if api == 1003][2:]
+        assert len(short_requests) == 1
+        assert 9400 <= len(short_requests[0].binary) <= 9700
+    finally:
+        server.destroy()
+
+
+def test_voicevox_tts_flicker_does_not_reset_first_playing_time(vui):
+    """再生中の 1->0->1 瞬断で初回 PLAYING 時刻が上書きされず過剰待機しないことを検証する。"""
+    from erasers_g1_api.tts import VoicevoxTTS
+    from voicevox_ros2_msgs.action import Speaking
+
+    # 16kHz / 1ch / 16bit の 2.0s 分 (64000 bytes)
+    wav_bytes = _make_pcm_wav_bytes(sample_rate=16000, frames=32000)
+    header, pcm = wav_bytes[:44], wav_bytes[44:]
+    chunk1, chunk2 = pcm[:51200], pcm[51200:]  # 1.6s + 0.4s
+    sent_count = {'start': 0}
+
+    def execute_cb(goal_handle):
+        for msg, data in (
+            ('Synthesizing audio (header)', header),
+            ('Synthesizing audio (chunk 1)', chunk1),
+        ):
+            fb = Speaking.Feedback()
+            fb.status = Speaking.Feedback.GENERATING
+            fb.message = msg
+            fb.wav_chunk = list(data)
+            goal_handle.publish_feedback(fb)
+        time.sleep(1.7)
+        fb = Speaking.Feedback()
+        fb.status = Speaking.Feedback.GENERATING
+        fb.message = 'Synthesizing audio (chunk 2)'
+        fb.wav_chunk = list(chunk2)
+        goal_handle.publish_feedback(fb)
+        goal_handle.succeed()
+        res = Speaking.Result()
+        res.success = True
+        res.wav_data = list(wav_bytes)
+        return res
+
+    def play(api):
+        if api == 1003:
+            sent_count['start'] += 1
+            if sent_count['start'] == 1:
+                vui.play_state(1)
+                vui.later(1.5, lambda: vui.play_state(0))
+            else:
+                vui.play_state(1)
+                vui.later(0.4, lambda: vui.play_state(0))
+
+    server = ActionServer(
+        vui.node,
+        Speaking,
+        '/speak',
+        execute_cb,
+        callback_group=ReentrantCallbackGroup(),
+        goal_callback=lambda _: GoalResponse.ACCEPT,
+        cancel_callback=lambda _: CancelResponse.ACCEPT,
+    )
+    vui.voice_hook = play
+    try:
+        tts = VoicevoxTTS(
+            vui.node,
+            timeout_sec=10,
+            playback_completion_quiet_sec=0.15,
+            prebuffer_sec=0.0,
+            min_chunk_sec=0.0,
+        )
+        t0 = time.monotonic()
+        assert tts.say('瞬断後の初回再生時刻保持テスト')
+        elapsed = time.monotonic() - t0
+        # t=1.7s で再開 -> t=2.1s で停止 -> quiet 0.15s で t~2.25s 完了 (旧バグなら 1.7+1.85=3.55s 超)
+        assert elapsed < 2.85
     finally:
         server.destroy()
 

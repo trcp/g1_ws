@@ -209,9 +209,11 @@ class VoicevoxTTS:
         speed_scale: float = 0.0,
         volume_scale: float = 0.0,
         stream_playback: bool = True,
-        playback_completion_quiet_sec: float = 0.3,
+        playback_completion_quiet_sec: float = 0.15,
         action_name: str = "/speak",
         server_wait_timeout_sec: float = 2.0,
+        prebuffer_sec: float = 0.8,
+        min_chunk_sec: float = 0.6,
     ):
         """VOICEVOX Action TTS クライアントを初期化する．
 
@@ -245,6 +247,10 @@ class VoicevoxTTS:
             Speaking Action 名．
         server_wait_timeout_sec : float, optional
             接続待機のタイムアウト［s］．
+        prebuffer_sec : float, optional
+            初回 START_PLAY 送信前に蓄積するプリバッファ秒数［s］（0 で無効）．
+        min_chunk_sec : float, optional
+            2 回目以降の START_PLAY 送信でまとめる最小チャンク秒数［s］（0 で無効）．
 
         Returns
         -------
@@ -262,6 +268,8 @@ class VoicevoxTTS:
             playback_completion_quiet_sec, "playback_completion_quiet_sec"
         )
         self._validate_positive_finite(server_wait_timeout_sec, "server_wait_timeout_sec")
+        self._validate_non_negative_finite(prebuffer_sec, "prebuffer_sec")
+        self._validate_non_negative_finite(min_chunk_sec, "min_chunk_sec")
         self._validate_scale(pitch_scale, "pitch_scale")
         self._validate_scale(intonation_scale, "intonation_scale")
         self._validate_scale(speed_scale, "speed_scale")
@@ -297,6 +305,8 @@ class VoicevoxTTS:
             node,
             api_timeout_sec=min(10.0, self._timeout_sec),
             playback_completion_quiet_sec=float(playback_completion_quiet_sec),
+            prebuffer_sec=float(prebuffer_sec),
+            min_chunk_sec=float(min_chunk_sec),
         )
 
         self._state_lock = Lock()
@@ -348,6 +358,15 @@ class VoicevoxTTS:
             raise ValueError(f"{name} must be a number")
         if not math.isfinite(value) or value <= 0.0:
             raise ValueError(f"{name} must be positive and finite")
+
+
+    @staticmethod
+    def _validate_non_negative_finite(value: float, name: str) -> None:
+        """0 以上の有限数値であるか検証する．"""
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{name} must be a number")
+        if not math.isfinite(value) or value < 0.0:
+            raise ValueError(f"{name} must be non-negative and finite")
 
 
     @staticmethod
